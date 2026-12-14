@@ -185,9 +185,6 @@ DASHBOARD_HTML = """
       --muted: #9ca3af;
       --silver: #e4e4e7;
       --accent: #ffffff;
-      --ok: #22c55e;
-      --warn: #f59e0b;
-      --bad: #ef4444;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', Tahoma, sans-serif; }
     body {
@@ -454,7 +451,6 @@ DASHBOARD_HTML = """
       </div>
     </header>
 
-    <!-- 1. الإحصائيات -->
     <section id="tab-overview" class="section active">
       <div class="grid-stats">
         <div class="card"><div class="stat-cap">إجمالي أعضاء السيرفر</div><div class="stat-num" id="st-members">0</div></div>
@@ -488,7 +484,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 2. الأوامر -->
     <section id="tab-commands" class="section">
       <div class="card" style="margin-bottom:18px;">
         <div class="card-header"><span class="card-title">➕ إضافة أمر مخصص للسيرفر</span><span class="tag">CUSTOM CMD</span></div>
@@ -528,7 +523,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 3. الحماية -->
     <section id="tab-security" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🛡️ منظومة الحماية — NEXO SECURITY</span><span class="tag">SHIELD</span></div>
@@ -564,7 +558,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 4. التذاكر -->
     <section id="tab-tickets" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🎫 إعدادات نظام التذاكر</span><span class="tag">TICKETS</span></div>
@@ -573,7 +566,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 5. التقديمات -->
     <section id="tab-applications" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">📝 إعدادات نظام التقديمات</span><span class="tag">APPLICATIONS</span></div>
@@ -584,7 +576,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 6. تغيير الأسماء -->
     <section id="tab-nicknames" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🪪 نظام تغيير أسماء الأعضاء التلقائي</span><span class="tag">NICKNAMES</span></div>
@@ -598,7 +589,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 7. الإدارة والترقيات -->
     <section id="tab-promotions" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🎖️ نظام النقاط والترقيات الإدارية</span><span class="tag">STAFF</span></div>
@@ -610,7 +600,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 8. اللوقات -->
     <section id="tab-logs" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">📜 تخصيص رومات السجلات (14 قسماً)</span><span class="tag">AUDIT LOGS</span></div>
@@ -619,7 +608,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 9. المجتمع -->
     <section id="tab-community" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🎉 أنظمة المجتمع والترحيب والمستويات</span><span class="tag">COMMUNITY</span></div>
@@ -633,7 +621,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 10. تخصيص البوت -->
     <section id="tab-customization" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">🎨 هوية وتخصيص NEXO SYSTEM</span><span class="tag">BRANDING</span></div>
@@ -653,7 +640,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- 11. دليل الشرح -->
     <section id="tab-guide" class="section">
       <div class="card">
         <div class="card-header"><span class="card-title">📘 دليل استخدام NEXO SYSTEM والأسئلة الشائعة</span><span class="tag">DOCS</span></div>
@@ -1006,8 +992,24 @@ def oauth_callback():
     if not isinstance(user_info, dict) or "id" not in user_info:
         return f"تعذر جلب بيانات المستخدم من Discord: {user_info}", 400
 
-    session["user"] = user_info
-    session["guilds"] = guilds_info if isinstance(guilds_info, list) else []
+    compact_guilds = [
+        {
+            "id": str(g.get("id")),
+            "name": str(g.get("name", "")),
+            "owner": bool(g.get("owner", False)),
+            "permissions": int(g.get("permissions", 0)),
+        }
+        for g in (guilds_info if isinstance(guilds_info, list) else [])
+    ]
+
+    compact_user = {
+        "id": str(user_info.get("id", "")),
+        "username": str(user_info.get("username", "")),
+    }
+
+    session.permanent = True
+    session["user"] = compact_user
+    session["guilds"] = compact_guilds
     return redirect("/")
 
 @app.route("/logout")
