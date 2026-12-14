@@ -6,8 +6,9 @@ from discord.ext import commands
 from discord import app_commands
 
 from config_manager import (
-    DATA_FILE,
     BANS_FILE,
+    DATA_FILE,
+    EXTRA_STATE_FILE,
     backup_file_to_guild,
     get_guild_config,
     load_json,
@@ -24,9 +25,6 @@ active_event = {
     "participants": {}
 }
 
-# ----------------------------------------------------
-# التحقق من الصلاحيات والأدوار
-# ----------------------------------------------------
 def is_guild_owner(member: discord.Member, guild: discord.Guild) -> bool:
     if not member or not guild:
         return False
@@ -41,25 +39,6 @@ def is_deputy_or_owner(member: discord.Member, guild: discord.Guild) -> bool:
     cfg = get_guild_config(guild)
     return member.id in cfg.get("deputies", [])
 
-def has_admin_authority(ctx_or_inter) -> bool:
-    author = ctx_or_inter.author if hasattr(ctx_or_inter, "author") else ctx_or_inter.user
-    guild = ctx_or_inter.guild
-    if not guild or not isinstance(author, discord.Member):
-        return False
-    if is_deputy_or_owner(author, guild) or author.guild_permissions.administrator:
-        return True
-    cfg = get_guild_config(guild)
-    mgr_id = cfg.get("admin_manager_role_id", 0)
-    return bool(mgr_id and any(r.id == mgr_id for r in author.roles))
-
-def can_manage_role_assignments(member: discord.Member, guild: discord.Guild) -> bool:
-    if not guild or not isinstance(member, discord.Member):
-        return False
-    if has_admin_authority_member(member, guild):
-        return True
-    cfg = get_guild_config(guild)
-    return member.id in cfg.get("role_givers", [])
-
 def has_admin_authority_member(member: discord.Member, guild: discord.Guild) -> bool:
     if not guild or not isinstance(member, discord.Member):
         return False
@@ -69,9 +48,18 @@ def has_admin_authority_member(member: discord.Member, guild: discord.Guild) -> 
     mgr_id = cfg.get("admin_manager_role_id", 0)
     return bool(mgr_id and any(r.id == mgr_id for r in member.roles))
 
-# ----------------------------------------------------
-# النقاط والترقيات
-# ----------------------------------------------------
+def has_admin_authority(ctx_or_inter) -> bool:
+    author = ctx_or_inter.author if hasattr(ctx_or_inter, "author") else ctx_or_inter.user
+    return has_admin_authority_member(author, ctx_or_inter.guild)
+
+def can_manage_role_assignments(member: discord.Member, guild: discord.Guild) -> bool:
+    if not guild or not isinstance(member, discord.Member):
+        return False
+    if has_admin_authority_member(member, guild):
+        return True
+    cfg = get_guild_config(guild)
+    return member.id in cfg.get("role_givers", [])
+
 def get_required_points_for_member(member: discord.Member, cfg: dict) -> int:
     tiers = cfg.get("promotion_tiers", [])
     if isinstance(tiers, list) and tiers:
@@ -201,9 +189,6 @@ async def add_action_points(
 
     await check_and_promote_member(bot_client, guild, staff, current_pts)
 
-# ----------------------------------------------------
-# تسجيل أوامر الإدارة والنقاط والفعاليات والعقوبات
-# ----------------------------------------------------
 def register_moderation_points(bot_client: commands.Bot) -> None:
     @bot_client.command(name="رتبة", aliases=["منح_رتبة", "giverole"])
     async def cmd_give_role(ctx: commands.Context, member: discord.Member, role: discord.Role):
@@ -370,8 +355,8 @@ def register_moderation_points(bot_client: commands.Bot) -> None:
             "participants": {}
         }
 
-        staff_role_id = cfg.get("staff_role_id", 0)
-        mention_txt = f"<@&{staff_role_id}>" if staff_role_id else ""
+        mention_role_id = cfg.get("staff_mention_role_id") or cfg.get("staff_role_id", 0)
+        mention_txt = f"<@&{mention_role_id}>" if mention_role_id else ""
         embed = discord.Embed(
             title="بدء فعالية إدارية",
             description=f"**العنوان:** {title}\n**النشاط المحتسب:** `{mapped}`\n**الحالة:** جارية",
@@ -410,6 +395,18 @@ def register_moderation_points(bot_client: commands.Bot) -> None:
         except Exception as e:
             print(f"خطأ في رتب التحذير: {e}")
 
+        records = load_json(EXTRA_STATE_FILE)
+        gid = str(interaction.guild.id)
+        records.setdefault(gid, {}).setdefault("warns_history", []).append({
+            "user_id": member.id,
+            "admin_id": interaction.user.id,
+            "type": warn_type,
+            "duration": duration,
+            "reason": reason,
+            "ts": int(time.time())
+        })
+        save_json(EXTRA_STATE_FILE, records)
+
         await send_log_embed(
             interaction.guild,
             "penalty_log_channel_id",
@@ -419,6 +416,36 @@ def register_moderation_points(bot_client: commands.Bot) -> None:
         )
         await add_action_points(bot_client, interaction.guild, interaction.user, "warn", f"إصدار {warn_type}")
         await interaction.response.send_message(f"تم تسجيل {warn_type} للعضو {member.mention}.", ephemeral=True)
+
+    @bot_client.tree.command(name="تحذيرات", description="عرض تحذيرات عضو محدد")
+    @app_commands.describe(member="العضو")
+    async def slash_warns_list(interaction: discord.Interaction, member: discord.Member):
+        records = load_json(EXTRA_STATE_FILE)
+        gid = str(interaction.guild.id)
+        items = [w for w in records.get(gid, {}).get("warns_history", []) if w.get("user_id") == member.id]
+        if not items:
+            return await interaction.response.send_message(f"لا توجد تحذيرات مسجلة للعضو {member.mention}.", ephemeral=True)
+        lines = [
+            f"`#{idx}` **{w.get('type')}** — السبب: {w.get('reason')} ({w.get('duration')})"
+            for idx, w in enumerate(items[-10:], 1)
+        ]
+        embed = discord.Embed(title=f"تحذيرات {member.display_name}", description="\n".join(lines), color=discord.Color.orange())
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @bot_client.tree.command(name="حذف-تحذير", description="حذف آخر تحذير مسجل لعضو")
+    @app_commands.describe(member="العضو")
+    async def slash_remove_warn(interaction: discord.Interaction, member: discord.Member):
+        if not has_admin_authority(interaction):
+            return await interaction.response.send_message("لا تملك صلاحية حذف التحذيرات.", ephemeral=True)
+        records = load_json(EXTRA_STATE_FILE)
+        gid = str(interaction.guild.id)
+        warns = records.get(gid, {}).get("warns_history", [])
+        for idx in range(len(warns) - 1, -1, -1):
+            if warns[idx].get("user_id") == member.id:
+                removed = warns.pop(idx)
+                save_json(EXTRA_STATE_FILE, records)
+                return await interaction.response.send_message(f"تم حذف آخر تحذير ({removed.get('type')}) للعضو {member.mention}.", ephemeral=True)
+        await interaction.response.send_message("لا توجد تحذيرات لحذفها لهذا العضو.", ephemeral=True)
 
     @bot_client.tree.command(name="تايم_أوت", description="إسكات عضو مؤقتاً بالدقائق")
     @app_commands.describe(member="العضو", minutes="المدة بالدقائق", reason="السبب", proof="الدليل (اختياري)")
