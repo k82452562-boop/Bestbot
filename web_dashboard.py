@@ -76,6 +76,8 @@ def set_bot_instance(b: Any) -> None:
 def _get_discord_guild(guild_id: str) -> Any:
     if not bot_instance or not str(guild_id).isdigit():
         return None
+    if getattr(bot_instance, "is_closed", lambda: False)():
+        return None
     return bot_instance.get_guild(int(guild_id))
 
 
@@ -136,17 +138,17 @@ def _get_authorized_guilds() -> list[dict[str, Any]]:
 
 def _check_guild_access(guild_id: str, required_perm: str | None = None) -> tuple[bool, str, dict[str, Any] | None]:
     if "user" not in session:
-        return False, "unauthorized", None
+        return False, "انتهت الجلسة، يرجى تسجيل الدخول مجدداً", None
     gid = str(guild_id)
     if not _get_discord_guild(gid):
-        return False, "bot_not_in_guild", None
+        return False, "البوت غير متصل بهذا السيرفر حالياً", None
     authorized = {x["id"]: x for x in _get_authorized_guilds()}
     entry = authorized.get(gid)
     if not entry:
-        return False, "forbidden", None
+        return False, "لا تملك صلاحية إدارة هذا السيرفر", None
     if required_perm and not entry["is_admin"]:
         if not entry.get("member_permissions", {}).get(required_perm, False):
-            return False, "permission_denied", entry
+            return False, "لا تملك الصلاحية المطلوبة لهذا الإجراء", entry
     return True, "ok", entry
 
 
@@ -886,207 +888,262 @@ DASHBOARD_TEMPLATE_HEAD = """
       notify(cfg.favorite_guild ? 'تمت إضافة السيرفر للمفضلة' : 'تمت إزالة السيرفر من المفضلة');
     }
 
+    function setBotStatusUI(connected, pingMs, uptimeStr) {
+      const stBot = document.getElementById('st-bot');
+      if (stBot) {
+        stBot.innerText = connected ? 'يعمل' : 'غير متصل';
+        stBot.className = 'st-pill ' + (connected ? 'st-ok' : 'st-stop');
+      }
+      document.getElementById('ov-ping').innerText = connected ? `${pingMs || 0}ms` : '—';
+      document.getElementById('ov-uptime').innerText = uptimeStr || (connected ? 'نشط' : 'غير متصل');
+    }
+
     async function loadGuild() {
       const id = gid();
-      if (!id) return;
-      const r = await fetch('/api/guild/' + id);
-      const data = await r.json();
-      if (!r.ok) { notify(data.error || 'تعذر التحميل'); return; }
-      cfg = data.config || {};
-      ov = data.overview || {};
-      meta = data.meta || {};
+      const permLbl = document.getElementById('permInfoLbl');
+      if (!id) {
+        if (permLbl) permLbl.innerText = 'الصلاحية: لا يوجد سيرفر محدد';
+        setBotStatusUI(false, 0, '—');
+        return;
+      }
 
-      document.getElementById('permInfoLbl').innerText = 'الصلاحية: ' + (meta.perm_label || 'مصرح');
-      document.getElementById('ov-mem').innerText = `${meta.member_count || 0} (${meta.online_count || 0})`;
-      document.getElementById('ov-ping').innerText = `${meta.ping_ms || 0}ms`;
-      document.getElementById('ov-uptime').innerText = meta.uptime_str || 'نشط';
+      if (permLbl) permLbl.innerText = 'الصلاحية: جاري التحقق...';
 
-      document.getElementById('ov-events').innerHTML = (ov.recent_logs || []).slice(0, 8).map(x =>
-        `<div class="item-row"><span>[${x.category}] ${x.action}</span><span class="badge">${x.created_at || ''}</span></div>`
-      ).join('') || '<div style="color:var(--muted)">لا توجد أحداث</div>';
+      try {
+        const r = await fetch('/api/guild/' + encodeURIComponent(id), { credentials: 'same-origin' });
+        let data = {};
+        try {
+          data = await r.json();
+        } catch (_) {
+          data = {};
+        }
 
-      const ctx1 = document.getElementById('ovChart').getContext('2d');
-      if (chart1) chart1.destroy();
-      chart1 = new Chart(ctx1, {
-        type: 'bar',
-        data: {
-          labels: ['التذاكر', 'التقديمات', 'الترقيات', 'الحماية', 'التحذيرات'],
-          datasets: [{ data: [ov.tickets_total || 0, ov.apps_total || 0, ov.promotions_total || 0, ov.security_incidents || 0, ov.warns_total || 0], backgroundColor: ['#71717a','#a1a1aa','#e4e4e7','#ef4444','#f59e0b'], borderRadius: 6 }]
-        },
-        options: { plugins: { legend: { display: false } }, scales: { x: { ticks: { color: '#d4d4d8' } }, y: { ticks: { color: '#9ca3af' } } } }
-      });
+        if (!r.ok) {
+          const errMsg = data.error || `تعذر جلب بيانات السيرفر (رمز ${r.status})`;
+          if (permLbl) permLbl.innerText = 'الحالة: ' + errMsg;
+          setBotStatusUI(false, 0, '—');
+          notify(errMsg);
+          return;
+        }
 
-      document.getElementById('an-total').innerText = meta.member_count || 0;
-      document.getElementById('an-msgs').innerText = ov.messages_total || 0;
-      document.getElementById('an-tkts').innerText = ov.tickets_total || 0;
-      document.getElementById('an-apps').innerText = ov.apps_total || 0;
-      document.getElementById('an-pen').innerText = `${ov.warns_total || 0} / ${ov.bans_total || 0}`;
-      renderRangeChart();
+        cfg = data.config || {};
+        ov = data.overview || {};
+        meta = data.meta || {};
 
-      document.getElementById('an-staff-list').innerHTML = (ov.staff || []).map(s =>
-        `<div class="item-row"><span><code>${s.user_id}</code> (${s.role_title})</span><span class="badge">${s.points} نقطة</span></div>`
-      ).join('') || '';
+        const isConnected = meta.bot_connected !== false;
+        if (permLbl) {
+          permLbl.innerText = 'الصلاحية: ' + (meta.perm_label || 'مصرح') + (isConnected ? '' : ' • البوت غير متصل');
+        }
+        document.getElementById('ov-mem').innerText = `${meta.member_count || 0} (${meta.online_count || 0})`;
+        setBotStatusUI(isConnected, meta.ping_ms || 0, meta.uptime_str || '');
 
-      const ch = cfg.channels || {};
-      const rl = cfg.roles || {};
-      document.getElementById('c-logs').value = ch.logs || '';
-      document.getElementById('c-ann').value = ch.announcements || '';
-      document.getElementById('c-app').value = ch.applications || '';
-      document.getElementById('c-tkt').value = ch.tickets || '';
-      document.getElementById('c-req').value = ch.admin_requests || '';
-      document.getElementById('c-rep').value = ch.reports || '';
-      document.getElementById('r-adm').value = rl.admin || '';
-      document.getElementById('r-mod').value = rl.moderator || '';
-      document.getElementById('r-hlp').value = rl.helper || '';
+        document.getElementById('ov-events').innerHTML = (ov.recent_logs || []).slice(0, 8).map(x =>
+          `<div class="item-row"><span>[${x.category}] ${x.action}</span><span class="badge">${x.created_at || ''}</span></div>`
+        ).join('') || '<div style="color:var(--muted)">لا توجد أحداث</div>';
 
-      const rep = cfg.reports || {};
-      document.getElementById('rep-daily').checked = !!rep.auto_daily;
-      document.getElementById('rep-weekly').checked = !!rep.auto_weekly;
-      document.getElementById('rep-monthly').checked = !!rep.auto_monthly;
-      document.getElementById('rep-ch').value = rep.report_channel_id || ch.reports || '';
-      document.getElementById('news-ch').value = rep.newspaper_channel_id || '';
-      document.getElementById('news-digest').innerHTML = `<div class="item-row"><span>ملخص السيرفر: الأعضاء ${meta.member_count || 0} • التذاكر ${ov.tickets_total || 0} • التقديمات ${ov.apps_total || 0}</span></div>`;
+        const ctx1 = document.getElementById('ovChart').getContext('2d');
+        if (chart1) chart1.destroy();
+        chart1 = new Chart(ctx1, {
+          type: 'bar',
+          data: {
+            labels: ['التذاكر', 'التقديمات', 'الترقيات', 'الحماية', 'التحذيرات'],
+            datasets: [{
+              data: [
+                ov.tickets_total || 0,
+                ov.apps_total || 0,
+                ov.promotions_total || 0,
+                ov.security_incidents || 0,
+                ov.warns_total || 0
+              ],
+              backgroundColor: ['#71717a', '#a1a1aa', '#e4e4e7', '#ef4444', '#f59e0b'],
+              borderRadius: 6
+            }]
+          },
+          options: {
+            plugins: { legend: { display: false } },
+            scales: {
+              x: { ticks: { color: '#d4d4d8' } },
+              y: { ticks: { color: '#9ca3af' } }
+            }
+          }
+        });
 
-      document.getElementById('churn-list').innerHTML = (ov.top_members || []).map(m =>
-        `<div class="item-row"><span><code>${m.user_id}</code> — رسائل: ${m.messages_count}</span><span class="badge">${m.messages_count < 5 ? 'انخفاض نشاط' : 'نشط'}</span></div>`
-      ).join('') || '<div style="color:var(--muted)">لا توجد بيانات نشاط كافية</div>';
+        document.getElementById('an-total').innerText = meta.member_count || 0;
+        document.getElementById('an-msgs').innerText = ov.messages_total || 0;
+        document.getElementById('an-tkts').innerText = ov.tickets_total || 0;
+        document.getElementById('an-apps').innerText = ov.apps_total || 0;
+        document.getElementById('an-pen').innerText = `${ov.warns_total || 0} / ${ov.bans_total || 0}`;
+        renderRangeChart();
 
-      document.getElementById('lang-default').value = cfg.language || 'ar';
-      document.getElementById('lang-map-list').innerHTML = Object.entries(cfg.channel_languages || {}).map(([k, v]) =>
-        `<div class="item-row"><span>روم <code>${k}</code></span><span class="badge">${v}</span></div>`
-      ).join('') || '';
+        document.getElementById('an-staff-list').innerHTML = (ov.staff || []).map(s =>
+          `<div class="item-row"><span><code>${s.user_id}</code> (${s.role_title})</span><span class="badge">${s.points} نقطة</span></div>`
+        ).join('') || '';
 
-      document.getElementById('tm-daily').checked = !!((cfg.backup_settings || {}).daily_enabled);
-      document.getElementById('tm-list').innerHTML = (ov.backups || []).map(b =>
-        `<div class="item-row"><span>#${b.id} • ${b.created_at} • رتب: ${b.roles_count} • رومات: ${b.channels_count} • ${b.size_bytes}B</span><button class="btn" onclick="restoreSnapshot(${b.id})">استرجاع</button></div>`
-      ).join('') || '<div style="color:var(--muted)">لا توجد لقطات محفوظة بعد</div>';
+        const ch = cfg.channels || {};
+        const rl = cfg.roles || {};
+        document.getElementById('c-logs').value = ch.logs || '';
+        document.getElementById('c-ann').value = ch.announcements || '';
+        document.getElementById('c-app').value = ch.applications || '';
+        document.getElementById('c-tkt').value = ch.tickets || '';
+        document.getElementById('c-req').value = ch.admin_requests || '';
+        document.getElementById('c-rep').value = ch.reports || '';
+        document.getElementById('r-adm').value = rl.admin || '';
+        document.getElementById('r-mod').value = rl.moderator || '';
+        document.getElementById('r-hlp').value = rl.helper || '';
 
-      const sec = cfg.security || {};
-      document.getElementById('sec-en').checked = !!sec.enabled;
-      document.getElementById('sec-nuke').checked = !!sec.anti_nuke;
-      document.getElementById('sec-spam').checked = !!sec.anti_spam;
-      document.getElementById('sec-flood').checked = !!sec.anti_flood;
-      document.getElementById('sec-mention').checked = !!sec.anti_mass_mention;
-      document.getElementById('sec-links').checked = !!sec.anti_suspicious_links;
-      document.getElementById('sec-ch').checked = !!sec.anti_channel_nuke;
-      document.getElementById('sec-audit').checked = !!sec.audit_watch;
-      document.getElementById('sec-punish').value = sec.punishment || 'strip_roles';
-      document.getElementById('sec-wl').value = (sec.whitelist_users || []).join(', ');
-      document.getElementById('drill-sim').checked = !!sec.simulation_mode;
-      document.getElementById('flt-words').value = (sec.banned_words || []).join(', ');
-      document.getElementById('flt-domains').value = (sec.banned_domains || []).join(', ');
-      document.getElementById('flt-ex-ch').value = (sec.exempt_channels || []).join(', ');
-      document.getElementById('flt-ex-rl').value = (sec.exempt_roles || []).join(', ');
-      document.getElementById('sh-en').checked = !!sec.anti_suspicious_accounts;
-      document.getElementById('sh-age').value = sec.min_account_age_days ?? 3;
-      document.getElementById('sh-wait').value = sec.account_shield_wait_minutes ?? 0;
+        const rep = cfg.reports || {};
+        document.getElementById('rep-daily').checked = !!rep.auto_daily;
+        document.getElementById('rep-weekly').checked = !!rep.auto_weekly;
+        document.getElementById('rep-monthly').checked = !!rep.auto_monthly;
+        document.getElementById('rep-ch').value = rep.report_channel_id || ch.reports || '';
+        document.getElementById('news-ch').value = rep.newspaper_channel_id || '';
+        document.getElementById('news-digest').innerHTML = `<div class="item-row"><span>ملخص السيرفر: الأعضاء ${meta.member_count || 0} • التذاكر ${ov.tickets_total || 0} • التقديمات ${ov.apps_total || 0}</span></div>`;
 
-      const em = sec.emergency_lock || {};
-      document.getElementById('em-badge').innerText = em.active ? 'نشط' : 'غير نشط';
-      document.getElementById('em-badge').className = 'st-pill ' + (em.active ? 'st-stop' : 'st-ok');
-      document.getElementById('em-dur').value = em.duration_minutes || 30;
-      document.getElementById('em-reason').value = em.reason || '';
-      document.getElementById('em-roles').value = (rl.emergency_lock || []).join(', ');
+        document.getElementById('churn-list').innerHTML = (ov.top_members || []).map(m =>
+          `<div class="item-row"><span><code>${m.user_id}</code> — رسائل: ${m.messages_count}</span><span class="badge">${m.messages_count < 5 ? 'انخفاض نشاط' : 'نشط'}</span></div>`
+        ).join('') || '<div style="color:var(--muted)">لا توجد بيانات نشاط كافية</div>';
 
-      document.getElementById('pun-list').innerHTML = (ov.punishments || []).map(p =>
-        `<div class="item-row"><span>${p.punishment_type} • <code>${p.target_user_id}</code> — ${p.reason}</span><span class="badge">${p.duration_minutes}د</span></div>`
-      ).join('') || '<div style="color:var(--muted)">لا توجد عقوبات</div>';
+        document.getElementById('lang-default').value = cfg.language || 'ar';
+        document.getElementById('lang-map-list').innerHTML = Object.entries(cfg.channel_languages || {}).map(([k, v]) =>
+          `<div class="item-row"><span>روم <code>${k}</code></span><span class="badge">${v}</span></div>`
+        ).join('') || '';
 
-      document.getElementById('rep-list').innerHTML = (ov.reports || []).map(rp =>
-        `<div class="item-row"><span>#${rp.id} • ${rp.category} • ${rp.description}</span><span class="badge">${rp.status}</span></div>`
-      ).join('') || '';
+        document.getElementById('tm-daily').checked = !!((cfg.backup_settings || {}).daily_enabled);
+        document.getElementById('tm-list').innerHTML = (ov.backups || []).map(b =>
+          `<div class="item-row"><span>#${b.id} • ${b.created_at} • رتب: ${b.roles_count} • رومات: ${b.channels_count} • ${b.size_bytes}B</span><button class="btn" onclick="restoreSnapshot(${b.id})">استرجاع</button></div>`
+        ).join('') || '<div style="color:var(--muted)">لا توجد لقطات محفوظة بعد</div>';
 
-      document.getElementById('logs-grid').innerHTML = logKeys.map(k =>
-        `<div class="field"><label>لوق ${k}</label><input id="lg-${k}" value="${(cfg.logs || {})[k] || ''}" /></div>`
-      ).join('');
+        const sec = cfg.security || {};
+        document.getElementById('sec-en').checked = !!sec.enabled;
+        document.getElementById('sec-nuke').checked = !!sec.anti_nuke;
+        document.getElementById('sec-spam').checked = !!sec.anti_spam;
+        document.getElementById('sec-flood').checked = !!sec.anti_flood;
+        document.getElementById('sec-mention').checked = !!sec.anti_mass_mention;
+        document.getElementById('sec-links').checked = !!sec.anti_suspicious_links;
+        document.getElementById('sec-ch').checked = !!sec.anti_channel_nuke;
+        document.getElementById('sec-audit').checked = !!sec.audit_watch;
+        document.getElementById('sec-punish').value = sec.punishment || 'strip_roles';
+        document.getElementById('sec-wl').value = (sec.whitelist_users || []).join(', ');
+        document.getElementById('drill-sim').checked = !!sec.simulation_mode;
+        document.getElementById('flt-words').value = (sec.banned_words || []).join(', ');
+        document.getElementById('flt-domains').value = (sec.banned_domains || []).join(', ');
+        document.getElementById('flt-ex-ch').value = (sec.exempt_channels || []).join(', ');
+        document.getElementById('flt-ex-rl').value = (sec.exempt_roles || []).join(', ');
+        document.getElementById('sh-en').checked = !!sec.anti_suspicious_accounts;
+        document.getElementById('sh-age').value = sec.min_account_age_days ?? 3;
+        document.getElementById('sh-wait').value = sec.account_shield_wait_minutes ?? 0;
 
-      document.getElementById('incidents-list').innerHTML = (ov.recent_logs || []).filter(x => x.category === 'security' || x.category === 'penalties').map(x =>
-        `<div class="item-row"><span>${x.created_at} • <strong>${x.action}</strong> — ${x.details}</span><span class="badge">${x.actor_id}</span></div>`
-      ).join('') || '<div style="color:var(--muted)">لا توجد حوادث مسجلة</div>';
+        const em = sec.emergency_lock || {};
+        document.getElementById('em-badge').innerText = em.active ? 'نشط' : 'غير نشط';
+        document.getElementById('em-badge').className = 'st-pill ' + (em.active ? 'st-stop' : 'st-ok');
+        document.getElementById('em-dur').value = em.duration_minutes || 30;
+        document.getElementById('em-reason').value = em.reason || '';
+        document.getElementById('em-roles').value = (rl.emergency_lock || []).join(', ');
 
-      document.getElementById('tk-types-list').innerHTML = (cfg.ticket_types || []).map(t =>
-        `<div class="item-row"><span><strong>${t.name}</strong> • حد: ${t.max_open_per_user} • أولوية: ${t.priority}</span></div>`
-      ).join('') || '';
-      document.getElementById('tk-history-list').innerHTML = (ov.tickets || []).map(t =>
-        `<div class="item-row"><span>#${t.id} • ${t.ticket_type_name} • ${t.status} • تقييم: ${t.rating || 0}/5</span></div>`
-      ).join('') || '';
+        document.getElementById('pun-list').innerHTML = (ov.punishments || []).map(p =>
+          `<div class="item-row"><span>${p.punishment_type} • <code>${p.target_user_id}</code> — ${p.reason}</span><span class="badge">${p.duration_minutes}د</span></div>`
+        ).join('') || '<div style="color:var(--muted)">لا توجد عقوبات</div>';
 
-      const vq = cfg.voice_queue || {};
-      document.getElementById('vq-en').checked = !!vq.enabled;
-      document.getElementById('vq-auto').checked = !!vq.auto_create_rooms;
-      document.getElementById('vq-ch').value = vq.waiting_channel_id || '';
-      document.getElementById('vq-roles').value = (vq.helper_role_ids || []).join(', ');
-      document.getElementById('vq-sessions').innerHTML = (ov.voice_sessions || []).map(v =>
-        `<div class="item-row"><span><code>${v.user_id}</code> • انتظار: ${v.wait_seconds}ث • حالة: ${v.status}</span></div>`
-      ).join('') || '';
+        document.getElementById('rep-list').innerHTML = (ov.reports || []).map(rp =>
+          `<div class="item-row"><span>#${rp.id} • ${rp.category} • ${rp.description}</span><span class="badge">${rp.status}</span></div>`
+        ).join('') || '';
 
-      document.getElementById('ap-list').innerHTML = (cfg.applications || []).map(a =>
-        `<div class="item-row"><span><strong>${a.title}</strong> (${(a.questions || []).length} أسئلة)</span><button class="btn" onclick="toggleApp('${a.id}')">${a.enabled ? 'إيقاف' : 'تشغيل'}</button></div>`
-      ).join('') || '';
-      document.getElementById('ap-subs').innerHTML = (ov.submissions || []).map(s =>
-        `<div class="item-row"><span>#${s.id} • ${s.app_title} • <code>${s.applicant_id}</code> (${s.status})</span><span class="row-flex"><button class="btn" onclick="revApp(${s.id},'accepted')">قبول</button><button class="btn" onclick="revApp(${s.id},'rejected')">رفض</button></span></div>`
-      ).join('') || '';
+        document.getElementById('logs-grid').innerHTML = logKeys.map(k =>
+          `<div class="field"><label>لوق ${k}</label><input id="lg-${k}" value="${(cfg.logs || {})[k] || ''}" /></div>`
+        ).join('');
 
-      document.getElementById('ar-btns-list').innerHTML = (cfg.admin_requests || []).map(b =>
-        `<div class="item-row"><span>${b.emoji || ''} <strong>${b.label}</strong></span><button class="btn" onclick="delAdminReqBtn('${b.id}')">حذف</button></div>`
-      ).join('') || '';
-      document.getElementById('ar-logs-list').innerHTML = (ov.admin_requests || []).map(r =>
-        `<div class="item-row"><span>#${r.id} • ${r.request_type} • <code>${r.requester_id}</code> (${r.status})</span></div>`
-      ).join('') || '';
+        document.getElementById('incidents-list').innerHTML = (ov.recent_logs || []).filter(x => x.category === 'security' || x.category === 'penalties').map(x =>
+          `<div class="item-row"><span>${x.created_at} • <strong>${x.action}</strong> — ${x.details}</span><span class="badge">${x.actor_id}</span></div>`
+        ).join('') || '<div style="color:var(--muted)">لا توجد حوادث مسجلة</div>';
 
-      document.getElementById('tr-list').innerHTML = ((cfg.promotions || {}).tracks || []).map(t =>
-        `<div class="item-row"><span><strong>${t.name}</strong> (${t.required_points} نقطة)</span><button class="btn" onclick="delTrack('${t.id}')">حذف</button></div>`
-      ).join('') || '';
-      document.getElementById('pt-hist').innerHTML = (ov.point_history || []).map(h =>
-        `<div class="item-row"><span><code>${h.user_id}</code> (${h.delta > 0 ? '+' + h.delta : h.delta}) — ${h.reason}</span></div>`
-      ).join('') || '';
+        document.getElementById('tk-types-list').innerHTML = (cfg.ticket_types || []).map(t =>
+          `<div class="item-row"><span><strong>${t.name}</strong> • حد: ${t.max_open_per_user} • أولوية: ${t.priority}</span></div>`
+        ).join('') || '';
+        document.getElementById('tk-history-list').innerHTML = (ov.tickets || []).map(t =>
+          `<div class="item-row"><span>#${t.id} • ${t.ticket_type_name} • ${t.status} • تقييم: ${t.rating || 0}/5</span></div>`
+        ).join('') || '';
 
-      document.getElementById('ev-list').innerHTML = (cfg.events || []).map(e =>
-        `<div class="item-row"><span><code>${e.id}</code> • <strong>${e.title}</strong> • ${e.date_time} • جائزة: ${e.reward}</span></div>`
-      ).join('') || '';
+        const vq = cfg.voice_queue || {};
+        document.getElementById('vq-en').checked = !!vq.enabled;
+        document.getElementById('vq-auto').checked = !!vq.auto_create_rooms;
+        document.getElementById('vq-ch').value = vq.waiting_channel_id || '';
+        document.getElementById('vq-roles').value = (vq.helper_role_ids || []).join(', ');
+        document.getElementById('vq-sessions').innerHTML = (ov.voice_sessions || []).map(v =>
+          `<div class="item-row"><span><code>${v.user_id}</code> • انتظار: ${v.wait_seconds}ث • حالة: ${v.status}</span></div>`
+        ).join('') || '';
 
-      const comm = cfg.community || {};
-      document.getElementById('lv-en').checked = !!comm.levels_enabled;
-      document.getElementById('lv-xp').value = comm.xp_per_message ?? 15;
-      document.getElementById('lv-cd').value = comm.xp_cooldown_seconds ?? 30;
-      document.getElementById('lv-msg').value = comm.level_up_message || '';
-      document.getElementById('lv-top').innerHTML = (ov.top_members || []).map((m, i) =>
-        `<div class="item-row"><span>#${i + 1} <code>${m.user_id}</code></span><span class="badge">Lv.${m.level} • ${m.xp} XP</span></div>`
-      ).join('') || '';
+        document.getElementById('ap-list').innerHTML = (cfg.applications || []).map(a =>
+          `<div class="item-row"><span><strong>${a.title}</strong> (${(a.questions || []).length} أسئلة)</span><button class="btn" onclick="toggleApp('${a.id}')">${a.enabled ? 'إيقاف' : 'تشغيل'}</button></div>`
+        ).join('') || '';
+        document.getElementById('ap-subs').innerHTML = (ov.submissions || []).map(s =>
+          `<div class="item-row"><span>#${s.id} • ${s.app_title} • <code>${s.applicant_id}</code> (${s.status})</span><span class="row-flex"><button class="btn" onclick="revApp(${s.id},'accepted')">قبول</button><button class="btn" onclick="revApp(${s.id},'rejected')">رفض</button></span></div>`
+        ).join('') || '';
 
-      document.getElementById('tpl-list').innerHTML = (cfg.templates || []).map(t =>
-        `<div class="item-row"><span><strong>${t.name}</strong> [${t.type}] — ${t.body}</span></div>`
-      ).join('') || '';
-      document.getElementById('disp-list').innerHTML = (ov.dispatches || []).map(d =>
-        `<div class="item-row"><span>[${d.dispatch_type}] ${d.target_info} — ${d.summary}</span></div>`
-      ).join('') || '';
-      document.getElementById('aut-list').innerHTML = (cfg.automations || []).map(a =>
-        `<div class="item-row"><span><strong>${a.name}</strong> (${a.event}) → <code>${a.channel_id}</code></span></div>`
-      ).join('') || '';
+        document.getElementById('ar-btns-list').innerHTML = (cfg.admin_requests || []).map(b =>
+          `<div class="item-row"><span>${b.emoji || ''} <strong>${b.label}</strong></span><button class="btn" onclick="delAdminReqBtn('${b.id}')">حذف</button></div>`
+        ).join('') || '';
+        document.getElementById('ar-logs-list').innerHTML = (ov.admin_requests || []).map(r =>
+          `<div class="item-row"><span>#${r.id} • ${r.request_type} • <code>${r.requester_id}</code> (${r.status})</span></div>`
+        ).join('') || '';
 
-      const al = cfg.alerts || {};
-      document.getElementById('al-ch').value = (al.security || {}).channel_id || '';
-      document.getElementById('al-dm').value = (al.security || {}).dm_user_id || '';
-      document.getElementById('al-sec').checked = !!((al.security || {}).enabled);
-      document.getElementById('al-tkt').checked = !!((al.tickets || {}).enabled);
-      document.getElementById('al-app').checked = !!((al.applications || {}).enabled);
-      document.getElementById('al-sys').checked = !!((al.bot_down || {}).enabled);
+        document.getElementById('tr-list').innerHTML = ((cfg.promotions || {}).tracks || []).map(t =>
+          `<div class="item-row"><span><strong>${t.name}</strong> (${t.required_points} نقطة)</span><button class="btn" onclick="delTrack('${t.id}')">حذف</button></div>`
+        ).join('') || '';
+        document.getElementById('pt-hist').innerHTML = (ov.point_history || []).map(h =>
+          `<div class="item-row"><span><code>${h.user_id}</code> (${h.delta > 0 ? '+' + h.delta : h.delta}) — ${h.reason}</span></div>`
+        ).join('') || '';
 
-      document.getElementById('sys-status-box').innerHTML = `
-        <div class="item-row"><span>حالة البوت</span><span class="st-pill st-ok">يعمل</span></div>
-        <div class="item-row"><span>سرعة الاستجابة</span><span class="badge">${meta.ping_ms || 0}ms</span></div>
-        <div class="item-row"><span>قاعدة البيانات</span><span class="st-pill st-ok">متصلة</span></div>
-        <div class="item-row"><span>وقت التشغيل</span><span class="badge">${meta.uptime_str || ''}</span></div>
-      `;
+        document.getElementById('ev-list').innerHTML = (cfg.events || []).map(e =>
+          `<div class="item-row"><span><code>${e.id}</code> • <strong>${e.title}</strong> • ${e.date_time} • جائزة: ${e.reward}</span></div>`
+        ).join('') || '';
 
-      document.getElementById('allSystemsGrid').innerHTML = allTabs.map(([k, lbl]) =>
-        `<div class="card"><div style="font-weight:700;margin-bottom:6px;">${lbl}</div><button class="btn" onclick="openTabById('${k}')">فتح القسم</button></div>`
-      ).join('');
+        const comm = cfg.community || {};
+        document.getElementById('lv-en').checked = !!comm.levels_enabled;
+        document.getElementById('lv-xp').value = comm.xp_per_message ?? 15;
+        document.getElementById('lv-cd').value = comm.xp_cooldown_seconds ?? 30;
+        document.getElementById('lv-msg').value = comm.level_up_message || '';
+        document.getElementById('lv-top').innerHTML = (ov.top_members || []).map((m, i) =>
+          `<div class="item-row"><span>#${i + 1} <code>${m.user_id}</code></span><span class="badge">Lv.${m.level} • ${m.xp} XP</span></div>`
+        ).join('') || '';
 
-      renderFavs();
-      renderCmds();
-      runAdvisorCheck();
-      runDoctorScan();
+        document.getElementById('tpl-list').innerHTML = (cfg.templates || []).map(t =>
+          `<div class="item-row"><span><strong>${t.name}</strong> [${t.type}] — ${t.body}</span></div>`
+        ).join('') || '';
+        document.getElementById('disp-list').innerHTML = (ov.dispatches || []).map(d =>
+          `<div class="item-row"><span>[${d.dispatch_type}] ${d.target_info} — ${d.summary}</span></div>`
+        ).join('') || '';
+        document.getElementById('aut-list').innerHTML = (cfg.automations || []).map(a =>
+          `<div class="item-row"><span><strong>${a.name}</strong> (${a.event}) → <code>${a.channel_id}</code></span></div>`
+        ).join('') || '';
+
+        const al = cfg.alerts || {};
+        document.getElementById('al-ch').value = (al.security || {}).channel_id || '';
+        document.getElementById('al-dm').value = (al.security || {}).dm_user_id || '';
+        document.getElementById('al-sec').checked = !!((al.security || {}).enabled);
+        document.getElementById('al-tkt').checked = !!((al.tickets || {}).enabled);
+        document.getElementById('al-app').checked = !!((al.applications || {}).enabled);
+        document.getElementById('al-sys').checked = !!((al.bot_down || {}).enabled);
+
+        document.getElementById('sys-status-box').innerHTML = `
+          <div class="item-row"><span>حالة البوت</span><span class="st-pill ${isConnected ? 'st-ok' : 'st-stop'}">${isConnected ? 'يعمل' : 'غير متصل'}</span></div>
+          <div class="item-row"><span>سرعة الاستجابة</span><span class="badge">${isConnected ? (meta.ping_ms || 0) + 'ms' : '—'}</span></div>
+          <div class="item-row"><span>قاعدة البيانات</span><span class="st-pill st-ok">متصلة</span></div>
+          <div class="item-row"><span>وقت التشغيل</span><span class="badge">${meta.uptime_str || ''}</span></div>
+        `;
+
+        document.getElementById('allSystemsGrid').innerHTML = allTabs.map(([k, lbl]) =>
+          `<div class="card"><div style="font-weight:700;margin-bottom:6px;">${lbl}</div><button class="btn" onclick="openTabById('${k}')">فتح القسم</button></div>`
+        ).join('');
+
+        renderFavs();
+        renderCmds();
+        runAdvisorCheck();
+        runDoctorScan();
+      } catch (err) {
+        if (permLbl) permLbl.innerText = 'الحالة: تعذر الاتصال بالخادم';
+        setBotStatusUI(false, 0, '—');
+        notify('حدث خطأ أثناء تحميل بيانات السيرفر');
+      }
     }
 
     function renderRangeChart() {
@@ -1621,13 +1678,14 @@ def api_guild(guild_id: str):
         payload = request.get_json(silent=True) or {}
         save_guild_config(guild_id, payload, g_name)
         log_event(guild_id, "server_settings", "تحديث إعدادات السيرفر من لوحة التحكم", "", actor_id)
-        if bot_instance:
+        if bot_instance and hasattr(bot_instance, "dispatch_dashboard_log"):
             bot_instance.dispatch_dashboard_log(guild_id, "server_settings", "تحديث إعدادات السيرفر", f"بواسطة <@{actor_id}>")
         return jsonify({"ok": True})
 
     cfg = get_guild_config(guild_id, g_name)
     overview = get_guild_overview(guild_id)
-    ping_ms = round(bot_instance.latency * 1000) if bot_instance and getattr(bot_instance, "latency", None) is not None else 0
+    bot_connected = bool(bot_instance and d_guild and not getattr(bot_instance, "is_closed", lambda: False)())
+    ping_ms = round(bot_instance.latency * 1000) if bot_connected and getattr(bot_instance, "latency", None) is not None else 0
     up_sec = int(time.time() - SERVER_START_TS)
     up_str = f"{up_sec // 3600}h {(up_sec % 3600) // 60}m"
 
@@ -1635,6 +1693,7 @@ def api_guild(guild_id: str):
         "config": cfg,
         "overview": overview,
         "meta": {
+            "bot_connected": bot_connected,
             "member_count": entry["member_count"] if entry else 0,
             "online_count": entry["online_count"] if entry else 0,
             "perm_label": entry["perm_label"] if entry else "",
@@ -1706,7 +1765,7 @@ def api_emergency(guild_id: str):
     }
     save_guild_config(guild_id, cfg)
     log_event(guild_id, "security", "تفعيل قفل الطوارئ" if active else "إلغاء قفل الطوارئ", str(body.get("reason", "")), actor_id)
-    if bot_instance:
+    if bot_instance and hasattr(bot_instance, "dispatch_dashboard_log"):
         bot_instance.dispatch_dashboard_log(guild_id, "security", "تحديث قفل الطوارئ", f"الحالة: {'مفعل' if active else 'متوقف'}")
     return jsonify({"ok": True})
 
@@ -1788,7 +1847,7 @@ def api_points(guild_id: str):
     actor_id = str(session["user"]["id"])
     pts = adjust_staff_points(guild_id, uid, delta, reason_txt, actor_id)
     log_event(guild_id, "points", f"تعديل نقاط <@{uid}> ({delta:+d})", f"السبب: {reason_txt} | الرصيد: {pts}", actor_id)
-    if bot_instance:
+    if bot_instance and hasattr(bot_instance, "dispatch_dashboard_log"):
         bot_instance.dispatch_dashboard_log(guild_id, "points", f"تعديل نقاط <@{uid}> ({delta:+d})", f"السبب: {reason_txt}")
     return jsonify({"ok": True, "points": pts})
 
@@ -1819,7 +1878,7 @@ def api_app_review(guild_id: str):
     if not res:
         return jsonify({"error": "not_found"}), 404
     log_event(guild_id, "applications", f"مراجعة تقديم #{sub_id} ({res['status']})", f"المتقدم: <@{res['applicant_id']}>", actor_id)
-    if bot_instance:
+    if bot_instance and hasattr(bot_instance, "dispatch_application_result"):
         bot_instance.dispatch_application_result(guild_id, res)
     return jsonify({"ok": True})
 
@@ -1848,7 +1907,7 @@ def api_announce(guild_id: str):
         return jsonify({"error": reason}), 403
     b = request.get_json(silent=True) or {}
     ch_id = str(b.get("channel_id", "")).strip()
-    if not ch_id.isdigit() or not bot_instance:
+    if not ch_id.isdigit() or not bot_instance or not hasattr(bot_instance, "dispatch_text_to_channel"):
         return jsonify({"error": "invalid_channel"}), 400
     ok = bot_instance.dispatch_text_to_channel(guild_id, ch_id, f"**{b.get('title', '')}**\n{b.get('body', '')}", "announcement")
     return jsonify({"ok": ok})
@@ -1861,7 +1920,7 @@ def api_dm(guild_id: str):
         return jsonify({"error": reason}), 403
     b = request.get_json(silent=True) or {}
     uid = str(b.get("user_id", "")).strip()
-    if not uid.isdigit() or not bot_instance:
+    if not uid.isdigit() or not bot_instance or not hasattr(bot_instance, "dispatch_dm_to_user"):
         return jsonify({"error": "invalid_user"}), 400
     ok = bot_instance.dispatch_dm_to_user(guild_id, uid, str(b.get("text", "")))
     return jsonify({"ok": ok})
@@ -1876,7 +1935,11 @@ def api_report(guild_id: str):
     ch_id = str(b.get("channel_id", "")).strip()
     ov_d = get_guild_overview(guild_id)
     txt = f"**تقرير ({b.get('period', 'daily')})**\nالأعضاء: {entry['member_count'] if entry else 0} | التذاكر: {ov_d['tickets_total']} | التقديمات: {ov_d['apps_total']} | التحذيرات: {ov_d['warns_total']}"
-    ok = bot_instance.dispatch_text_to_channel(guild_id, ch_id, txt, "report") if (ch_id.isdigit() and bot_instance) else False
+    ok = (
+        bot_instance.dispatch_text_to_channel(guild_id, ch_id, txt, "report")
+        if (ch_id.isdigit() and bot_instance and hasattr(bot_instance, "dispatch_text_to_channel"))
+        else False
+    )
     return jsonify({"ok": ok})
 
 
@@ -1889,7 +1952,11 @@ def api_newspaper(guild_id: str):
     ch_id = str(b.get("channel_id", "")).strip()
     ov_d = get_guild_overview(guild_id)
     txt = f"**📰 جريدة السيرفر**\nالأعضاء: {entry['member_count'] if entry else 0} | الرسائل: {ov_d['messages_total']} | الحوادث الأمنية: {ov_d['security_incidents']}"
-    ok = bot_instance.dispatch_text_to_channel(guild_id, ch_id, txt, "newspaper") if (ch_id.isdigit() and bot_instance) else False
+    ok = (
+        bot_instance.dispatch_text_to_channel(guild_id, ch_id, txt, "newspaper")
+        if (ch_id.isdigit() and bot_instance and hasattr(bot_instance, "dispatch_text_to_channel"))
+        else False
+    )
     return jsonify({"ok": ok})
 
 
