@@ -4,11 +4,13 @@ import os
 import time
 from typing import Any
 
+import discord
 import requests
 from flask import Flask, jsonify, redirect, render_template_string, request, session
 
 from commands_catalog import CATEGORIES, COMMAND_DEFINITIONS
 from database import (
+    _connect,
     add_event_participant,
     adjust_staff_points,
     backup_database_file,
@@ -110,7 +112,11 @@ def _get_authorized_guilds() -> list[dict[str, Any]]:
         access = cfg.get("dashboard_access", {})
         allowed_users = [str(x) for x in access.get("allowed_users", [])]
         if is_admin or (uid and uid in allowed_users):
-            online_cnt = sum(1 for m in d_guild.members if m.status != discord.Status.offline) if hasattr(d_guild, "members") else 0
+            online_cnt = (
+                sum(1 for m in d_guild.members if m.status != discord.Status.offline)
+                if hasattr(d_guild, "members")
+                else 0
+            )
             icon_url = str(d_guild.icon.url) if getattr(d_guild, "icon", None) else ""
             result.append({
                 "id": gid,
@@ -189,7 +195,7 @@ LOGIN_HTML = """
 </html>
 """
 
-DASHBOARD_HTML = """
+DASHBOARD_TEMPLATE_HEAD = """
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -290,57 +296,16 @@ DASHBOARD_HTML = """
     <div id="favs-container"></div>
 
     <button class="grp-title" onclick="toggleGrp('g-core')"><span>الأساسيات والتحليلات</span><span>▾</span></button>
-    <div class="grp-items" id="g-core">
-      {{ nav_item('overview', '📊 نظرة عامة', 'LIVE') }}
-      {{ nav_item('all_systems', '🧩 جميع الأنظمة', '37') }}
-      {{ nav_item('advisor', '🧭 مستشار الإعداد', '') }}
-      {{ nav_item('analytics', '📈 الإحصائيات', '') }}
-      {{ nav_item('reports', '📑 التقارير', '') }}
-      {{ nav_item('doctor', '🩺 طبيب السيرفر', '') }}
-      {{ nav_item('newspaper', '📰 جريدة السيرفر', '') }}
-      {{ nav_item('churn', '📉 توقع المغادرين', '') }}
-      {{ nav_item('settings', '⚙️ إعدادات السيرفر', '') }}
-      {{ nav_item('timemachine', '⏳ آلة الزمن', '14d') }}
-      {{ nav_item('migrate', '🔄 الانتقال من بوت آخر', '') }}
-    </div>
+    <div class="grp-items" id="g-core">__GRP_CORE__</div>
 
     <button class="grp-title" onclick="toggleGrp('g-sec')"><span>الحماية والإشراف والسجلات</span><span>▾</span></button>
-    <div class="grp-items" id="g-sec">
-      {{ nav_item('security', '🛡️ الحماية', '') }}
-      {{ nav_item('drill', '🎯 مناورة الحماية', '') }}
-      {{ nav_item('filter', '🧹 الفلتر والتنظيم', '') }}
-      {{ nav_item('shield', '🪪 درع الحسابات', '') }}
-      {{ nav_item('permray', '🔦 أشعة الصلاحيات', '') }}
-      {{ nav_item('emergency', '🚨 قفل الطوارئ', '') }}
-      {{ nav_item('punishments', '⚖️ العقوبات والبلاغات', '') }}
-      {{ nav_item('logs', '📜 السجلات', '14') }}
-      {{ nav_item('incidents', '🎞️ إعادة عرض الحوادث', '') }}
-      {{ nav_item('members', '👥 الأعضاء', '') }}
-    </div>
+    <div class="grp-items" id="g-sec">__GRP_SEC__</div>
 
     <button class="grp-title" onclick="toggleGrp('g-ops')"><span>الدعم والطلبات والترقيات</span><span>▾</span></button>
-    <div class="grp-items" id="g-ops">
-      {{ nav_item('tickets', '🎫 التذاكر', '') }}
-      {{ nav_item('voice', '🎧 الدعم الصوتي والطابور', '') }}
-      {{ nav_item('applications', '📝 الاستمارات والتقديمات', '') }}
-      {{ nav_item('admin_req', '📋 لوحة الطلبات الإدارية', '') }}
-      {{ nav_item('promotions', '🎖️ الترقيات والنقاط', '') }}
-      {{ nav_item('events', '🎉 الفعاليات', '') }}
-      {{ nav_item('levels', '⭐ التفاعل والمستويات', '') }}
-      {{ nav_item('commands', '⚡ الأوامر (' ~ cmd_count ~ ')', '') }}
-    </div>
+    <div class="grp-items" id="g-ops">__GRP_OPS__</div>
 
     <button class="grp-title" onclick="toggleGrp('g-msg')"><span>الرسائل والأتمتة والنظام</span><span>▾</span></button>
-    <div class="grp-items" id="g-msg">
-      {{ nav_item('announcements', '📢 الإعلانات', '') }}
-      {{ nav_item('dm', '✉️ الرسائل الخاصة', '') }}
-      {{ nav_item('templates', '🗂️ القوالب', '') }}
-      {{ nav_item('dispatch_log', '📤 سجل الإرسال', '') }}
-      {{ nav_item('automation', '🤖 الأتمتة والمجدولة', '') }}
-      {{ nav_item('language', '🌐 اللغة', 'AR/EN') }}
-      {{ nav_item('alerts', '🔔 مركز التنبيهات', '') }}
-      {{ nav_item('status', '🩺 حالة النظام', '') }}
-    </div>
+    <div class="grp-items" id="g-msg">__GRP_MSG__</div>
   </aside>
 
   <main class="main">
@@ -379,7 +344,6 @@ DASHBOARD_HTML = """
     </div>
     {% endif %}
 
-    <!-- نظرة عامة -->
     <section id="sec-overview" class="section active">
       <div class="grid-stats">
         <div class="card"><div class="stat-k">الأعضاء (المتصلون)</div><div class="stat-v" id="ov-mem">0 (0)</div></div>
@@ -409,12 +373,10 @@ DASHBOARD_HTML = """
       <div class="card"><div class="card-title"><span>إحصائيات النشاط</span></div><canvas id="ovChart" height="90"></canvas></div>
     </section>
 
-    <!-- جميع الأنظمة -->
     <section id="sec-all_systems" class="section">
       <div class="card"><div class="card-title"><span>دليل جميع الأنظمة (37 قسماً)</span></div><div class="grid-3" id="allSystemsGrid"></div></div>
     </section>
 
-    <!-- مستشار الإعداد -->
     <section id="sec-advisor" class="section">
       <div class="card">
         <div class="card-title"><span>مستشار الإعداد وفحص الجاهزية</span><span class="badge" id="adv-pct">0%</span></div>
@@ -423,7 +385,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- الإحصائيات والتقارير -->
     <section id="sec-analytics" class="section">
       <div class="grid-stats">
         <div class="card"><div class="stat-k">إجمالي الأعضاء</div><div class="stat-v" id="an-total">0</div></div>
@@ -460,7 +421,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- طبيب السيرفر -->
     <section id="sec-doctor" class="section">
       <div class="card">
         <div class="card-title"><span>طبيب السيرفر لفحص الرومات والرتب والصلاحيات</span><button class="btn" onclick="runDoctorScan()">إعادة الفحص</button></div>
@@ -468,7 +428,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- جريدة السيرفر وتوقع المغادرين -->
     <section id="sec-newspaper" class="section">
       <div class="card">
         <div class="card-title"><span>جريدة السيرفر والملخص الدوري</span></div>
@@ -485,7 +444,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- إعدادات السيرفر واللغة -->
     <section id="sec-settings" class="section">
       <div class="card">
         <div class="card-title"><span>إعدادات السيرفر الأساسية والرومات والرتب</span></div>
@@ -518,7 +476,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- آلة الزمن والانتقال من بوت آخر -->
     <section id="sec-timemachine" class="section">
       <div class="card">
         <div class="card-title"><span>آلة الزمن — النسخ الاحتياطي (14 يوماً) والاسترجاع</span></div>
@@ -544,7 +501,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- الحماية والإشراف -->
     <section id="sec-security" class="section">
       <div class="card">
         <div class="card-title"><span>الحماية الشاملة</span></div>
@@ -620,7 +576,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- العقوبات والبلاغات والسجلات والحوادث والأعضاء -->
     <section id="sec-punishments" class="section">
       <div class="grid-2">
         <div class="card"><div class="card-title"><span>سجل العقوبات</span></div><div id="pun-list"></div></div>
@@ -650,7 +605,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- التذاكر والدعم الصوتي والتقديمات والطلبات الإدارية والترقيات والفعاليات والمستويات والأوامر -->
     <section id="sec-tickets" class="section">
       <div class="card">
         <div class="card-title"><span>نظام التذاكر وأنواعها وإحصائياتها</span></div>
@@ -777,7 +731,6 @@ DASHBOARD_HTML = """
       </div>
     </section>
 
-    <!-- الرسائل والأتمتة والتنبيهات وحالة النظام -->
     <section id="sec-announcements" class="section">
       <div class="card">
         <div class="card-title"><span>الإعلانات</span></div>
@@ -1484,27 +1437,102 @@ DASHBOARD_HTML = """
   </script>
 </body>
 </html>
-""".replace(
-    "{{ nav_item('overview', '📊 نظرة عامة', 'LIVE') }}",
-    "".join(
-        f"""<div class="nav-btn {'active' if k=='overview' else ''}" onclick="switchTab('{k}', this)"><span>{lbl}</span><span style="display:flex;align-items:center;gap:4px;">{f'<span class="badge">{tg}</span>' if tg else ''}<button class="star-btn" data-k="{k}" onclick="toggleFavPage('{k}', event)" title="مفضلة">★</button></span></div>"""
-        for k, lbl, tg in [
-            ('overview','📊 نظرة عامة','LIVE'),('all_systems','🧩 جميع الأنظمة','37'),('advisor','🧭 مستشار الإعداد',''),
-            ('analytics','📈 الإحصائيات',''),('reports','📑 التقارير',''),('doctor','🩺 طبيب السيرفر',''),
-            ('newspaper','📰 جريدة السيرفر',''),('churn','📉 توقع المغادرين',''),('settings','⚙️ إعدادات السيرفر',''),
-            ('timemachine','⏳ آلة الزمن','14d'),('migrate','🔄 الانتقال من بوت آخر',''),('security','🛡️ الحماية',''),
-            ('drill','🎯 مناورة الحماية',''),('filter','🧹 الفلتر والتنظيم',''),('shield','🪪 درع الحسابات',''),
-            ('permray','🔦 أشعة الصلاحيات',''),('emergency','🚨 قفل الطوارئ',''),('punishments','⚖️ العقوبات والبلاغات',''),
-            ('logs','📜 السجلات','14'),('incidents','🎞️ إعادة عرض الحوادث',''),('members','👥 الأعضاء',''),
-            ('tickets','🎫 التذاكر',''),('voice','🎧 الدعم الصوتي والطابور',''),('applications','📝 الاستمارات والتقديمات',''),
-            ('admin_req','📋 لوحة الطلبات الإدارية',''),('promotions','🎖️ الترقيات والنقاط',''),('events','🎉 الفعاليات',''),
-            ('levels','⭐ التفاعل والمستويات',''),('commands','⚡ الأوامر (' ~ cmd_count ~ ')',''),('announcements','📢 الإعلانات',''),
-            ('dm','✉️ الرسائل الخاصة',''),('templates','🗂️ القوالب',''),('dispatch_log','📤 سجل الإرسال',''),
-            ('automation','🤖 الأتمتة والمجدولة',''),('language','🌐 اللغة','AR/EN'),('alerts','🔔 مركز التنبيهات',''),
-            ('status','🩺 حالة النظام','')
-        ]
+"""
+
+
+def _build_nav_html(items: list[tuple[str, str, str]], active_key: str = "") -> str:
+    out = []
+    for k, lbl, tg in items:
+        act = " active" if k == active_key else ""
+        badge_html = f'<span class="badge">{tg}</span>' if tg else ""
+        out.append(
+            f'<div class="nav-btn{act}" onclick="switchTab(\'{k}\', this)">'
+            f"<span>{lbl}</span>"
+            f'<span style="display:flex;align-items:center;gap:4px;">{badge_html}'
+            f'<button class="star-btn" data-k="{k}" onclick="toggleFavPage(\'{k}\', event)" title="مفضلة">★</button>'
+            f"</span></div>"
+        )
+    return "".join(out)
+
+
+def _render_dashboard_html(
+    user: dict,
+    guilds: list[dict],
+    invite_url: str,
+    version: str,
+    last_update: str,
+    cmd_count: int,
+    categories: dict,
+    cmds_json: list,
+    logo_svg: str,
+) -> str:
+    grp_core = _build_nav_html(
+        [
+            ("overview", "📊 نظرة عامة", "LIVE"),
+            ("all_systems", "🧩 جميع الأنظمة", "37"),
+            ("advisor", "🧭 مستشار الإعداد", ""),
+            ("analytics", "📈 الإحصائيات", ""),
+            ("reports", "📑 التقارير", ""),
+            ("doctor", "🩺 طبيب السيرفر", ""),
+            ("newspaper", "📰 جريدة السيرفر", ""),
+            ("churn", "📉 توقع المغادرين", ""),
+            ("settings", "⚙️ إعدادات السيرفر", ""),
+            ("timemachine", "⏳ آلة الزمن", "14d"),
+            ("migrate", "🔄 الانتقال من بوت آخر", ""),
+        ],
+        active_key="overview",
     )
-)
+    grp_sec = _build_nav_html([
+        ("security", "🛡️ الحماية", ""),
+        ("drill", "🎯 مناورة الحماية", ""),
+        ("filter", "🧹 الفلتر والتنظيم", ""),
+        ("shield", "🪪 درع الحسابات", ""),
+        ("permray", "🔦 أشعة الصلاحيات", ""),
+        ("emergency", "🚨 قفل الطوارئ", ""),
+        ("punishments", "⚖️ العقوبات والبلاغات", ""),
+        ("logs", "📜 السجلات", "14"),
+        ("incidents", "🎞️ إعادة عرض الحوادث", ""),
+        ("members", "👥 الأعضاء", ""),
+    ])
+    grp_ops = _build_nav_html([
+        ("tickets", "🎫 التذاكر", ""),
+        ("voice", "🎧 الدعم الصوتي والطابور", ""),
+        ("applications", "📝 الاستمارات والتقديمات", ""),
+        ("admin_req", "📋 لوحة الطلبات الإدارية", ""),
+        ("promotions", "🎖️ الترقيات والنقاط", ""),
+        ("events", "🎉 الفعاليات", ""),
+        ("levels", "⭐ التفاعل والمستويات", ""),
+        ("commands", f"⚡ الأوامر ({cmd_count})", ""),
+    ])
+    grp_msg = _build_nav_html([
+        ("announcements", "📢 الإعلانات", ""),
+        ("dm", "✉️ الرسائل الخاصة", ""),
+        ("templates", "🗂️ القوالب", ""),
+        ("dispatch_log", "📤 سجل الإرسال", ""),
+        ("automation", "🤖 الأتمتة والمجدولة", ""),
+        ("language", "🌐 اللغة", "AR/EN"),
+        ("alerts", "🔔 مركز التنبيهات", ""),
+        ("status", "🩺 حالة النظام", ""),
+    ])
+
+    assembled = (
+        DASHBOARD_TEMPLATE_HEAD.replace("__GRP_CORE__", grp_core)
+        .replace("__GRP_SEC__", grp_sec)
+        .replace("__GRP_OPS__", grp_ops)
+        .replace("__GRP_MSG__", grp_msg)
+    )
+    return render_template_string(
+        assembled,
+        user=user,
+        guilds=guilds,
+        invite_url=invite_url,
+        version=version,
+        last_update=last_update,
+        cmd_count=cmd_count,
+        categories=categories,
+        cmds_json=cmds_json,
+        logo_svg=logo_svg,
+    )
 
 
 @app.route("/")
@@ -1517,8 +1545,7 @@ def index():
         return render_template_string(LOGIN_HTML, oauth_url=oauth_url, invite_url=BOT_INVITE_URL, logo_svg=NEXO_LOGO_SVG)
 
     guilds = _get_authorized_guilds()
-    return render_template_string(
-        DASHBOARD_HTML,
+    return _render_dashboard_html(
         user=session["user"],
         guilds=guilds,
         invite_url=BOT_INVITE_URL,
@@ -1702,7 +1729,6 @@ def api_restore(guild_id: str, snap_id: int):
     allowed, reason, _ = _check_guild_access(guild_id, "can_edit_settings")
     if not allowed:
         return jsonify({"error": reason}), 403
-    from database import _connect
     with _connect() as conn:
         row = conn.execute("SELECT snapshot_json FROM time_machine_backups WHERE id = ? AND guild_id = ?", (snap_id, str(guild_id))).fetchone()
     if not row:
@@ -1873,7 +1899,6 @@ def api_rep_update(guild_id: str):
     if not allowed:
         return jsonify({"error": reason}), 403
     b = request.get_json(silent=True) or {}
-    from database import _connect
     with _connect() as conn:
         conn.execute(
             "UPDATE reports_log SET status = ?, resolution_note = ? WHERE id = ? AND guild_id = ?",
