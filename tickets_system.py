@@ -156,7 +156,7 @@ class AddUserToTicketModal(discord.ui.Modal, title="إضافة عضو إلى ا�
             await interaction.response.send_message(f"تعذر إضافة العضو: {e}", ephemeral=True)
 
 # ----------------------------------------------------
-# أزرار داخل التذكرة (استلام / إلغاء استلام / تذكير / إضافة / تغيير اسم / إغلاق)
+# أزرار داخل التذكرة
 # ----------------------------------------------------
 class TicketClaimAndManageView(discord.ui.View):
     def __init__(self, bot_client: commands.Bot):
@@ -270,7 +270,8 @@ class TicketClaimAndManageView(discord.ui.View):
         cfg = get_guild_config(interaction.guild)
         log_ch = interaction.guild.get_channel(cfg.get("ticket_log_channel_id", 0))
         if log_ch:
-            claimer_txt = f"<@{info['claimed_by']}>" if info.get("claimed_by") else "غير محدد"
+            claimer_id = info.get("claimed_by", 0)
+            claimer_txt = f"<@{claimer_id}>" if claimer_id else "غير محدد"
             log_emb = discord.Embed(
                 title="سجل إغلاق تذكرة",
                 description=(
@@ -430,7 +431,12 @@ class TicketSectionSelect(discord.ui.Select):
             "مرحباً {member}، سيقوم فريق العمل بمساعدتك قريباً.\n"
             "يرجى وصف مشكلتك أو طلبك بالتفصيل والانتظار."
         )
-        welcome_body = welcome_tpl.replace("{member}", interaction.user.mention).replace("{section}", sec_label).replace("{number}", str(ticket_num))
+        welcome_body = (
+            welcome_tpl
+            .replace("{member}", interaction.user.mention)
+            .replace("{section}", sec_label)
+            .replace("{number}", str(ticket_num))
+        )
 
         embed = discord.Embed(
             title=f"تذكرة #{ticket_num} — {sec_label}",
@@ -671,6 +677,12 @@ def register_tickets_system(bot_client: commands.Bot) -> None:
             return await ctx.send("هذا الأمر مخصص للإدارة المصرح لها.", delete_after=6)
         cfg = get_guild_config(ctx.guild)
         sections = get_guild_ticket_sections(ctx.guild)
+
+        cat_id = cfg.get("ticket_category_id", 0)
+        log_id = cfg.get("ticket_log_channel_id", 0)
+        cat_display = f"<#{cat_id}>" if cat_id else "`غير محدد`"
+        log_display = f"<#{log_id}>" if log_id else "`غير محدد`"
+
         sec_summary = "\n".join(
             f"• `{k}` — **{v.get('label')}** ({'مفتوح' if v.get('open', True) else 'مغلق'}) | رتب: `{len(v.get('allowed_roles', []))}`"
             for k, v in sections.items()
@@ -679,8 +691,8 @@ def register_tickets_system(bot_client: commands.Bot) -> None:
         embed = discord.Embed(
             title="لوحة تحكم نظام التذاكر",
             description=(
-                f"**الكاتجوري:** {f'<#{cfg[\"ticket_category_id\"]}>' if cfg.get('ticket_category_id') else '`غير محدد`'}\n"
-                f"**روم السجل:** {f'<#{cfg[\"ticket_log_channel_id\"]}>' if cfg.get('ticket_log_channel_id') else '`غير محدد`'}\n\n"
+                f"**الكاتجوري:** {cat_display}\n"
+                f"**روم السجل:** {log_display}\n\n"
                 f"**الأقسام الحالية:**\n{sec_summary}"
             ),
             color=discord.Color.blurple()
