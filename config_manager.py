@@ -9,6 +9,7 @@ COOLDOWN_FILE = "cooldowns.json"
 BANS_FILE = "active_bans.json"
 RATINGS_FILE = "ratings.json"
 TICKETS_FILE = "tickets_state.json"
+EXTRA_STATE_FILE = "system_records.json"
 
 DEFAULT_PREFIXES = ("!", ".")
 
@@ -72,6 +73,7 @@ def default_guild_config(guild: discord.Guild = None) -> dict:
         "role_givers": [],
         "staff_role_id": 0,
         "admin_manager_role_id": 0,
+        "staff_mention_role_id": 0,
         "unverified_role_id": 0,
         "verified_role_id": 0,
         "visitor_role_id": 0,
@@ -89,8 +91,9 @@ def default_guild_config(guild: discord.Guild = None) -> dict:
         "apply_result_channel_id": 0,
         "penalty_log_channel_id": 0,
         "admin_action_log_channel_id": 0,
-        # رومات الأنظمة والفعاليات والتحقق والتذاكر
+        # رومات الأنظمة والفعاليات والتحقق والتذاكر والتقديم والاقتراحات
         "apply_review_channel_id": 0,
+        "suggestion_channel_id": 0,
         "event_announce_channel_id": 0,
         "nickname_channel_id": 0,
         "nickname_min_len": 2,
@@ -98,19 +101,29 @@ def default_guild_config(guild: discord.Guild = None) -> dict:
         "nickname_prefix": "",
         "ticket_panel_channel_id": 0,
         "ticket_category_id": 0,
+        "applications_open": True,
+        "emergency_mode": False,
+        "attack_mode": False,
         "ticket_types": {
-            "عام": {
-                "label": "دعم عام",
+            "support": {
+                "label": "التواصل مع الدعم الفني",
+                "description": "للتواصل مع فريق الدعم الفني.",
+                "emoji": "🛠️",
+                "open": True,
                 "allowed_roles": [],
-                "allowed_users": [],
-                "description": "فتح تذكرة للاستفسارات العامة والدعم"
+                "allowed_users": []
             }
         },
-        # النقاط والترقيات والنماذج والاختصارات
+        # النقاط والترقيات والحماية
         "points_config": dict(DEFAULT_POINTS_VALUES),
         "junior_points_req": 40,
         "middle_points_req": 70,
         "promotion_tiers": [],
+        "anti_nuke_enabled": True,
+        "anti_spam_enabled": True,
+        "max_channel_deletes": 2,
+        "max_spam_messages": 5,
+        "spam_window_seconds": 6,
         "custom_models": dict(DEFAULT_CUSTOM_MODELS),
         "custom_aliases": {}
     }
@@ -131,6 +144,8 @@ def get_guild_config(guild: discord.Guild) -> dict:
 
         if not isinstance(cfg.get("custom_aliases"), dict):
             cfg["custom_aliases"] = {}
+        if not isinstance(cfg.get("promotion_tiers"), list):
+            cfg["promotion_tiers"] = []
         if not isinstance(cfg.get("ticket_types"), dict) or not cfg["ticket_types"]:
             cfg["ticket_types"] = default_guild_config(guild)["ticket_types"]
     return cfg
@@ -213,7 +228,8 @@ async def restore_backups_on_start(bot_client: discord.Client) -> None:
                         "points_backup.json": DATA_FILE,
                         "ratings_backup.json": RATINGS_FILE,
                         "tickets_backup.json": TICKETS_FILE,
-                        "guild_configs_backup.json": CONFIG_FILE
+                        "guild_configs_backup.json": CONFIG_FILE,
+                        "system_records_backup.json": EXTRA_STATE_FILE
                     }
                     target = mapping.get(att.filename)
                     if target and not os.path.exists(target):
