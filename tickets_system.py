@@ -113,9 +113,6 @@ async def build_transcript_file(channel: discord.TextChannel) -> discord.File:
             lines.append(f"   مرفق: {att.url}")
     return discord.File(io.BytesIO("\n".join(lines).encode("utf-8")), filename=f"transcript-{channel.name}.txt")
 
-# ----------------------------------------------------
-# نوافذ التعديل داخل التذاكر
-# ----------------------------------------------------
 class RenameTicketModal(discord.ui.Modal, title="تغيير اسم التذكرة"):
     new_name = discord.ui.TextInput(
         label="الاسم الجديد للتذكرة",
@@ -155,9 +152,6 @@ class AddUserToTicketModal(discord.ui.Modal, title="إضافة عضو إلى ا�
         except Exception as e:
             await interaction.response.send_message(f"تعذر إضافة العضو: {e}", ephemeral=True)
 
-# ----------------------------------------------------
-# أزرار داخل التذكرة
-# ----------------------------------------------------
 class TicketClaimAndManageView(discord.ui.View):
     def __init__(self, bot_client: commands.Bot):
         super().__init__(timeout=None)
@@ -329,9 +323,6 @@ class ClosedTicketActionsView(discord.ui.View):
             save_tickets_state(state)
         await interaction.channel.delete(reason=f"حذف تذكرة بواسطة {interaction.user}")
 
-# ----------------------------------------------------
-# قائمة اختيار نوع التذكرة للعضو
-# ----------------------------------------------------
 class TicketSectionSelect(discord.ui.Select):
     def __init__(self, bot_client: commands.Bot, guild: discord.Guild):
         self.bot = bot_client
@@ -459,9 +450,6 @@ class TicketCenterView(discord.ui.View):
         super().__init__(timeout=None)
         self.add_item(TicketSectionSelect(bot_client, guild))
 
-# ----------------------------------------------------
-# لوحة إدارة التذاكر والأقسام من داخل ديسكورد
-# ----------------------------------------------------
 class AddOrEditSectionModal(discord.ui.Modal, title="إضافة أو تعديل قسم تذكرة"):
     sec_key_inp = discord.ui.TextInput(
         label="مفتاح القسم (بالإنجليزية بدون مسافات)",
