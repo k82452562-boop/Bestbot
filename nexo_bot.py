@@ -706,7 +706,7 @@ async def daily_maintenance_task() -> None:
 def main() -> None:
     init_db()
     if not BOT_TOKEN:
-        raise RuntimeError("DISCORD_BOT_TOKEN غير مضبوط في متغيرات البيئة.")
+        raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
 
     import threading
 
