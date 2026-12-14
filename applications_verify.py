@@ -3,6 +3,7 @@ import re
 import time
 import discord
 from discord.ext import commands
+from discord import app_commands
 
 from config_manager import (
     COOLDOWN_FILE,
@@ -70,17 +71,12 @@ class ApplicationReviewView(discord.ui.View):
 
         await add_action_points(self.bot, self.guild, interaction.user, "apply_accept", f"قبول هوية ({self.applicant})")
 
-        result_embed = discord.Embed(
-            title="نتيجة تقديم الهوية: مقبول",
-            description=(
-                f"**العضو:** {self.applicant.mention}\n"
-                f"**المسؤول:** {interaction.user.mention}\n"
-                f"**الرتبة الممنوحة:** {verified.mention if verified else 'غير محددة'}"
-            ),
-            color=discord.Color.green(),
-            timestamp=discord.utils.utcnow()
+        desc = (
+            f"**العضو:** {self.applicant.mention}\n"
+            f"**المسؤول:** {interaction.user.mention}\n"
+            f"**الرتبة الممنوحة:** {verified.mention if verified else 'غير محددة'}"
         )
-        await send_log_embed(self.guild, "apply_result_channel_id", "نتيجة تقديم الهوية: مقبول", result_embed.description, discord.Color.green())
+        await send_log_embed(self.guild, "apply_result_channel_id", "نتيجة تقديم الهوية: مقبول", desc, discord.Color.green())
         await interaction.response.send_message(f"تم قبول هوية {self.applicant.mention} ونشر النتيجة.", ephemeral=True)
 
     @discord.ui.button(label="رفض الهوية", style=discord.ButtonStyle.red, custom_id="app_reject_btn_v1")
@@ -120,6 +116,10 @@ class ApplicationStartView(discord.ui.View):
 
     @discord.ui.button(label="تقديم الهوية", style=discord.ButtonStyle.blurple, custom_id="open_app_flow_v1")
     async def start_application(self, interaction: discord.Interaction, button: discord.ui.Button):
+        cfg = get_guild_config(interaction.guild)
+        if not bool(cfg.get("applications_open", True)):
+            return await interaction.response.send_message("باب التقديم مغلق حالياً في هذا السيرفر.", ephemeral=True)
+
         uid = str(interaction.user.id)
         cooldowns = load_json(COOLDOWN_FILE)
         if uid in cooldowns:
@@ -159,7 +159,6 @@ class ApplicationStartView(discord.ui.View):
             except asyncio.TimeoutError:
                 return await interaction.user.send("انتهى الوقت المحدد للإجابة. يمكنك بدء التقديم مجدداً.")
 
-        cfg = get_guild_config(interaction.guild)
         review_ch = interaction.guild.get_channel(cfg.get("apply_review_channel_id", 0))
         if review_ch:
             embed = discord.Embed(
@@ -174,8 +173,8 @@ class ApplicationStartView(discord.ui.View):
             embed.add_field(name="3. اسم الحساب", value=answers[2], inline=False)
             embed.add_field(name="4. الإقرار", value=answers[3], inline=False)
 
-            staff_role_id = cfg.get("staff_role_id", 0)
-            mention = f"<@&{staff_role_id}>" if staff_role_id else None
+            mention_role_id = cfg.get("staff_mention_role_id") or cfg.get("staff_role_id", 0)
+            mention = f"<@&{mention_role_id}>" if mention_role_id else None
             view = ApplicationReviewView(self.bot, interaction.user, interaction.guild)
             await review_ch.send(content=mention, embed=embed, view=view)
 
@@ -279,3 +278,43 @@ def register_applications_verify(bot_client: commands.Bot) -> None:
             f"**المسؤول:** {ctx.author.mention}\n**الأعضاء بدون رتب:** `{len(no_role_members)}`\n**الممنوحون:** `{assigned_count}`",
             discord.Color.blue()
         )
+
+    @bot_client.tree.command(name="التقديم-فتح", description="فتح باب التقديم في السيرفر")
+    async def slash_open_apply(interaction: discord.Interaction):
+        if not has_admin_authority(interaction):
+            return await interaction.response.send_message("هذا الأمر مخصص للإدارة المصرح لها.", ephemeral=True)
+        cfg = get_guild_config(interaction.guild)
+        cfg["applications_open"] = True
+        from config_manager import save_guild_config
+        save_guild_config(bot_client, interaction.guild, cfg)
+        await interaction.response.send_message("تم فتح باب التقديم بنجاح.", ephemeral=True)
+
+    @bot_client.tree.command(name="التقديم-اغلاق", description="إغلاق باب التقديم في السيرفر")
+    async def slash_close_apply(interaction: discord.Interaction):
+        if not has_admin_authority(interaction):
+            return await interaction.response.send_message("هذا الأمر مخصص للإدارة المصرح لها.", ephemeral=True)
+        cfg = get_guild_config(interaction.guild)
+        cfg["applications_open"] = False
+        from config_manager import save_guild_config
+        save_guild_config(bot_client, interaction.guild, cfg)
+        await interaction.response.send_message("تم إغلاق باب التقديم بنجاح.", ephemeral=True)
+
+    @bot_client.tree.command(name="اقتراح", description="إرسال اقتراح جديد للسيرفر")
+    @app_commands.describe(suggestion="نص الاقتراح")
+    async def slash_suggest(interaction: discord.Interaction, suggestion: str):
+        cfg = get_guild_config(interaction.guild)
+        ch = interaction.guild.get_channel(cfg.get("suggestion_channel_id", 0)) or interaction.channel
+        embed = discord.Embed(
+            title="اقتراح جديد",
+            description=suggestion[:2000],
+            color=discord.Color.blurple(),
+            timestamp=discord.utils.utcnow()
+        )
+        embed.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+        msg = await ch.send(embed=embed)
+        try:
+            await msg.add_reaction("👍")
+            await msg.add_reaction("👎")
+        except Exception:
+            pass
+        await interaction.response.send_message("تم إرسال اقتراحك بنجاح.", ephemeral=True)
