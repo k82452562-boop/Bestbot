@@ -1,381 +1,365 @@
-import io
+import asyncio
+import datetime
 import os
 import re
 import time
 from collections import defaultdict, deque
-from datetime import timedelta
+
 import discord
 from discord.ext import commands
 
-from commands_catalog import make_embed, register_all_catalog_commands
+from commands_catalog import CATEGORIES, COMMAND_DEFINITIONS
 from database import (
-    get_conn,
+    add_event_participant,
+    add_message_xp,
+    adjust_staff_points,
+    create_application_submission,
     get_guild_config,
-    init_db,
     log_event,
-    save_guild_config,
-    update_member_stat,
 )
+from web_dashboard import BOT_INVITE_URL, set_bot_instance
 
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-intents.guilds = True
-intents.webhooks = True
 
-async def dynamic_prefix(bot_client: commands.Bot, message: discord.Message):
-    if not message.guild:
-        return "!"
-    cfg = get_guild_config(message.guild.id, message.guild.name)
-    pfx = cfg.get("prefix") or "!"
-    return (pfx, "!") if pfx != "!" else "!"
+class NexoBot(commands.Bot):
+    def __init__(self) -> None:
+        intents = discord.Intents.all()
+        super().__init__(command_prefix=self._dynamic_prefix, intents=intents, help_command=None)
+        self.spam_tracker: dict[tuple[str, str], deque[float]] = defaultdict(lambda: deque(maxlen=10))
+        self.nuke_tracker: dict[tuple[str, str, str], deque[float]] = defaultdict(lambda: deque(maxlen=15))
 
-bot = commands.Bot(command_prefix=dynamic_prefix, intents=intents, help_command=None)
+    async def _dynamic_prefix(self, bot: commands.Bot, message: discord.Message) -> str:
+        if not message.guild:
+            return "!"
+        cfg = get_guild_config(str(message.guild.id), message.guild.name)
+        return cfg.get("prefix", "!") or "!"
 
-_spam_buckets = defaultdict(lambda: deque(maxlen=20))
-_audit_buckets = defaultdict(lambda: deque(maxlen=15))
+    async def setup_hook(self) -> None:
+        set_bot_instance(self)
 
-async def dispatch_log(guild: discord.Guild, log_type: str, title: str, description: str, color: discord.Color = None) -> None:
-    cfg = get_guild_config(guild.id, guild.name)
-    logs_map = cfg.get("logs", {})
-    ch_id = logs_map.get(log_type) or logs_map.get("general")
-    if not ch_id:
-        return
-    ch = guild.get_channel(int(ch_id)) if str(ch_id).isdigit() else None
-    if ch:
+    def _get_log_channel(self, guild: discord.Guild, category: str) -> discord.TextChannel | None:
+        cfg = get_guild_config(str(guild.id), guild.name)
+        logs_map = cfg.get("logs", {})
+        cid = logs_map.get(category) or logs_map.get("general") or ""
+        if str(cid).isdigit():
+            ch = guild.get_channel(int(cid))
+            if isinstance(ch, discord.TextChannel):
+                return ch
+        return None
+
+    async def send_log(self, guild: discord.Guild, category: str, title: str, description: str, color: int = 0x2B2D31) -> None:
+        ch = self._get_log_channel(guild, category)
+        if not ch:
+            return
+        cfg = get_guild_config(str(guild.id), guild.name)
+        embed = discord.Embed(
+            title=title,
+            description=description,
+            color=color,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.set_footer(text=cfg.get("embed_footer") or "NEXO SYSTEM")
         try:
-            await ch.send(embed=make_embed(cfg, title, description, color))
-        except Exception:
+            await ch.send(embed=embed)
+        except discord.HTTPException:
             pass
 
-# ---------------------------------------------------------
-# نظام التذاكر التفاعلي الكامل
-# ---------------------------------------------------------
-class TicketControlView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+    def dispatch_dashboard_log(self, guild_id: str, category: str, action: str, details: str = "") -> None:
+        if not self.loop or not guild_id.isdigit():
+            return
+        guild = self.get_guild(int(guild_id))
+        if guild:
+            asyncio.run_coroutine_threadsafe(self.send_log(guild, category, f"لوحة التحكم • {action}", details), self.loop)
 
-    @discord.ui.button(label="استلام التذكرة", style=discord.ButtonStyle.success, emoji="📥", custom_id="nexo_t_claim")
-    async def claim_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        conn = get_conn()
-        row = conn.execute("SELECT * FROM tickets WHERE channel_id = ?", (str(interaction.channel.id),)).fetchone()
-        if not row:
-            conn.close()
-            return await interaction.response.send_message("هذه القناة ليست مسجلة كتذكرة.", ephemeral=True)
-        conn.execute("UPDATE tickets SET claimer_id = ? WHERE channel_id = ?", (str(interaction.user.id), str(interaction.channel.id)))
-        conn.commit()
-        conn.close()
+    def dispatch_application_result(self, guild_id: str, submission: dict) -> None:
+        if not self.loop or not guild_id.isdigit():
+            return
+        guild = self.get_guild(int(guild_id))
+        if not guild:
+            return
+        status_ar = "تم القبول ✅" if submission.get("status") == "accepted" else "تم الرفض ❌"
+        desc = f"المتقدم: <@{submission.get('applicant_id')}>\nالنموذج: **{submission.get('app_title')}**\nالحالة: **{status_ar}**"
+        asyncio.run_coroutine_threadsafe(self.send_log(guild, "applications", "نتيجة مراجعة تقديم", desc), self.loop)
 
-        cfg = get_guild_config(interaction.guild.id, interaction.guild.name)
-        pts = int(cfg.get("promotions", {}).get("points_per_ticket", 2))
-        update_member_stat(interaction.guild.id, interaction.user.id, staff_points=pts, tickets_handled=1)
-        log_event(interaction.guild.id, "tickets", "استلام تذكرة", f"#{row['ticket_number']}", str(interaction.user.id))
-        await interaction.response.send_message(f"📥 تم استلام التذكرة وتولي مسؤوليتها بواسطة {interaction.user.mention}")
-
-    @discord.ui.button(label="إغلاق وحفظ Transcript", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="nexo_t_close")
-    async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer()
-        lines = [f"NEXO SYSTEM TRANSCRIPT — #{interaction.channel.name}", "=" * 50]
-        async for msg in interaction.channel.history(limit=400, oldest_first=True):
-            lines.append(f"[{msg.created_at.strftime('%Y-%m-%d %H:%M')}] {msg.author}: {msg.content}")
-        transcript_str = "\n".join(lines)
-
-        conn = get_conn()
-        conn.execute(
-            "UPDATE tickets SET status = 'closed', transcript_text = ?, closed_at = ? WHERE channel_id = ?",
-            (transcript_str, int(time.time()), str(interaction.channel.id))
-        )
-        conn.commit()
-        conn.close()
-
-        update_member_stat(interaction.guild.id, interaction.user.id, tickets_closed=1)
-        log_event(interaction.guild.id, "tickets", "إغلاق تذكرة", interaction.channel.name, str(interaction.user.id))
-
-        cfg = get_guild_config(interaction.guild.id, interaction.guild.name)
-        log_ch_id = cfg.get("logs", {}).get("tickets") or cfg.get("logs", {}).get("general")
-        if log_ch_id and str(log_ch_id).isdigit():
-            log_ch = interaction.guild.get_channel(int(log_ch_id))
-            if log_ch:
-                f = discord.File(io.BytesIO(transcript_str.encode("utf-8")), filename=f"transcript-{interaction.channel.name}.txt")
-                await log_ch.send(
-                    embed=make_embed(cfg, "سجل إغلاق تذكرة", f"**التذكرة:** `{interaction.channel.name}`\n**أغلقت بواسطة:** {interaction.user.mention}"),
-                    file=f
+    async def on_member_join(self, member: discord.Member) -> None:
+        cfg = get_guild_config(str(member.guild.id), member.guild.name)
+        await self.send_log(member.guild, "members", "دخول عضو جديد", f"العضو: {member.mention} (`{member.id}`)", 0x22C55E)
+        comm = cfg.get("community", {})
+        if comm.get("welcome_enabled") and str(comm.get("welcome_channel_id", "")).isdigit():
+            wch = member.guild.get_channel(int(comm["welcome_channel_id"]))
+            if isinstance(wch, discord.TextChannel):
+                msg = str(comm.get("welcome_message", "")).format(
+                    user=member.mention, guild=member.guild.name, count=member.guild.member_count
                 )
+                await wch.send(msg)
 
-        await interaction.followup.send("تم إغلاق التذكرة وحفظ السجل. سيتم حذف الروم خلال 5 ثوانٍ...")
-        await discord.utils.sleep_until(discord.utils.utcnow() + timedelta(seconds=5))
+    async def on_member_remove(self, member: discord.Member) -> None:
+        await self.send_log(member.guild, "members", "خروج عضو من السيرفر", f"العضو: {member} (`{member.id}`)", 0xEF4444)
+
+    async def on_message_delete(self, message: discord.Message) -> None:
+        if not message.guild or message.author.bot:
+            return
+        await self.send_log(
+            message.guild,
+            "messages",
+            "حذف رسالة",
+            f"الكاتب: {message.author.mention}\nالروم: {message.channel.mention}\nالمحتوى: {message.content[:800] or '[مرفق/إمبيد]'}",
+        )
+
+    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        if not before.guild or before.author.bot or before.content == after.content:
+            return
+        await self.send_log(
+            before.guild,
+            "messages",
+            "تعديل رسالة",
+            f"الكاتب: {before.author.mention}\nالروم: {before.channel.mention}\nقبل: {before.content[:400]}\nبعد: {after.content[:400]}",
+        )
+
+    async def _apply_security_punishment(self, guild: discord.Guild, offender: discord.Member, reason: str) -> None:
+        cfg = get_guild_config(str(guild.id), guild.name)
+        sec = cfg.get("security", {})
+        if offender.id == guild.owner_id or str(offender.id) in [str(x) for x in sec.get("whitelist_users", [])]:
+            return
+        punish = sec.get("punishment", "strip_roles")
         try:
-            await interaction.channel.delete(reason="إغلاق تذكرة NEXO SYSTEM")
-        except Exception:
+            if punish == "ban":
+                await offender.ban(reason=reason)
+            elif punish == "kick":
+                await offender.kick(reason=reason)
+            elif punish == "timeout":
+                await offender.timeout(datetime.timedelta(minutes=15), reason=reason)
+            else:
+                removable = [r for r in offender.roles if r != guild.default_role and r < guild.me.top_role]
+                if removable:
+                    await offender.remove_roles(*removable, reason=reason)
+        except discord.HTTPException:
             pass
+        log_event(str(guild.id), "security", f"إجراء أمني ضد {offender}", reason, str(offender.id))
+        await self.send_log(guild, "security", "تنبيه حماية أمنية", f"العضو: {offender.mention} (`{offender.id}`)\nالسبب: {reason}", 0xEF4444)
 
-class TicketCategorySelect(discord.ui.Select):
-    def __init__(self, guild: discord.Guild):
-        cfg = get_guild_config(guild.id, guild.name)
-        cats = cfg.get("tickets", {}).get("categories", {})
-        options = []
-        for k, v in list(cats.items())[:25]:
-            label = v.get("label", k)
-            if not v.get("open", True):
-                label = f"{label} (مغلق)"
-            options.append(discord.SelectOption(
-                label=label[:100],
-                value=k[:100],
-                description=(v.get("description") or "فتح تذكرة")[:100],
-                emoji=v.get("emoji") or None
-            ))
-        super().__init__(placeholder="اختر قسم التذكرة...", min_values=1, max_values=1, options=options, custom_id="nexo_t_select")
+    async def on_message(self, message: discord.Message) -> None:
+        if not message.guild or message.author.bot:
+            return
+        gid = str(message.guild.id)
+        cfg = get_guild_config(gid, message.guild.name)
+        sec = cfg.get("security", {})
 
-    async def callback(self, interaction: discord.Interaction):
-        sec_key = self.values[0]
-        cfg = get_guild_config(interaction.guild.id, interaction.guild.name)
-        sec = cfg.get("tickets", {}).get("categories", {}).get(sec_key)
-        if not sec or not sec.get("open", True):
-            return await interaction.response.send_message("هذا القسم مغلق حالياً.", ephemeral=True)
+        if sec.get("enabled"):
+            if sec.get("anti_spam"):
+                q = self.spam_tracker[(gid, str(message.author.id))]
+                now = time.time()
+                q.append(now)
+                recent = [t for t in q if now - t <= 6]
+                if len(recent) >= 6:
+                    await self._apply_security_punishment(message.guild, message.author, "رصد سبام متكرر")
+                    return
 
-        t_num = int(cfg.get("tickets", {}).get("counter", 0)) + 1
-        cfg["tickets"]["counter"] = t_num
-        save_guild_config(interaction.guild.id, cfg)
+            if sec.get("anti_mass_mention") and len(message.mentions) >= 5:
+                await self._apply_security_punishment(message.guild, message.author, "منشن جماعي مفرط")
+                return
 
-        cat_id = cfg.get("channels", {}).get("ticket_category_id")
-        category = interaction.guild.get_channel(int(cat_id)) if cat_id and str(cat_id).isdigit() else None
+            if sec.get("anti_suspicious_links") and re.search(r"https?://\S+", message.content):
+                if not message.author.guild_permissions.manage_messages:
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        pass
+                    await self.send_log(message.guild, "security", "حذف رابط", f"العضو: {message.author.mention} في {message.channel.mention}")
 
-        overwrites = {
-            interaction.guild.default_role: discord.PermissionOverwrite(view_channel=False),
-            interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
-            interaction.guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True)
-        }
-        for rid in sec.get("staff_roles", []):
-            r = interaction.guild.get_role(int(rid)) if str(rid).isdigit() else None
-            if r:
-                overwrites[r] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+            for bw in sec.get("banned_words", []):
+                if bw and bw.lower() in message.content.lower():
+                    try:
+                        await message.delete()
+                    except discord.HTTPException:
+                        pass
+                    await self.send_log(message.guild, "security", "حذف كلمة ممنوعة", f"العضو: {message.author.mention} في {message.channel.mention}")
+                    break
 
-        ch = await interaction.guild.create_text_channel(
-            name=f"ticket-{t_num}",
-            category=category,
-            overwrites=overwrites
+        comm = cfg.get("community", {})
+        if comm.get("levels_enabled"):
+            add_message_xp(gid, str(message.author.id), int(comm.get("xp_per_message", 15)))
+
+        prefix = await self._dynamic_prefix(self, message)
+        if message.content.startswith(prefix):
+            raw_cmd = message.content[len(prefix):].strip().split()[0].lower() if message.content[len(prefix):].strip() else ""
+            disabled = (cfg.get("commands_control") or {}).get("disabled_commands", [])
+            if raw_cmd in disabled:
+                await message.reply("هذا الأمر معطّل حالياً من لوحة التحكم.", mention_author=False)
+                return
+            customs = (cfg.get("commands_control") or {}).get("custom_commands", {})
+            if raw_cmd in customs:
+                await message.reply(str(customs[raw_cmd]), mention_author=False)
+                return
+
+        await self.process_commands(message)
+
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel) -> None:
+        cfg = get_guild_config(str(channel.guild.id), channel.guild.name)
+        await self.send_log(channel.guild, "channels", "حذف روم", f"الاسم: `#{channel.name}` (`{channel.id}`)")
+        if cfg.get("security", {}).get("enabled") and cfg.get("security", {}).get("anti_channel_nuke"):
+            async for entry in channel.guild.audit_logs(limit=1, action=discord.AuditLogAction.channel_delete):
+                if entry.user and not entry.user.bot:
+                    member = channel.guild.get_member(entry.user.id)
+                    if member:
+                        await self._apply_security_punishment(channel.guild, member, f"حذف الروم {channel.name}")
+
+    async def on_guild_role_delete(self, role: discord.Role) -> None:
+        cfg = get_guild_config(str(role.guild.id), role.guild.name)
+        await self.send_log(role.guild, "roles", "حذف رتبة", f"الرتبة: `{role.name}` (`{role.id}`)")
+        if cfg.get("security", {}).get("enabled") and cfg.get("security", {}).get("anti_role_nuke"):
+            async for entry in role.guild.audit_logs(limit=1, action=discord.AuditLogAction.role_delete):
+                if entry.user and not entry.user.bot:
+                    member = role.guild.get_member(entry.user.id)
+                    if member:
+                        await self._apply_security_punishment(role.guild, member, f"حذف الرتبة {role.name}")
+
+
+bot = NexoBot()
+
+
+@bot.command(name="help")
+async def cmd_help(ctx: commands.Context, section: str = "") -> None:
+    if not section:
+        lines = [f"• **`{k}`** — {v}" for k, v in CATEGORIES.items()]
+        embed = discord.Embed(
+            title=f"قائمة أقسام NEXO SYSTEM ({len(COMMAND_DEFINITIONS)} أمر)",
+            description="\n".join(lines) + f"\n\n[إضافة البوت إلى سيرفرك]({BOT_INVITE_URL})",
+            color=0x2B2D31,
         )
-        conn = get_conn()
-        conn.execute(
-            "INSERT INTO tickets (channel_id, guild_id, ticket_number, category_key, author_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (str(ch.id), str(interaction.guild.id), t_num, sec_key, str(interaction.user.id), int(time.time()))
-        )
-        conn.commit()
-        conn.close()
-
-        welcome = cfg.get("tickets", {}).get("welcome_message", "مرحباً {user}").replace("{user}", interaction.user.mention).replace("{category}", sec.get("label", sec_key))
-        await ch.send(content=interaction.user.mention, embed=make_embed(cfg, f"تذكرة #{t_num} • {sec.get('label', sec_key)}", welcome), view=TicketControlView())
-        await interaction.response.send_message(f"تم فتح تذكرتك: {ch.mention}", ephemeral=True)
-
-class TicketPanelView(discord.ui.View):
-    def __init__(self, guild: discord.Guild):
-        super().__init__(timeout=None)
-        self.add_item(TicketCategorySelect(guild))
-
-# ---------------------------------------------------------
-# نظام الحماية المتكامل (Security Engine)
-# ---------------------------------------------------------
-async def _execute_security_action(guild: discord.Guild, member: discord.Member, reason: str) -> None:
-    cfg = get_guild_config(guild.id, guild.name)
-    sec = cfg.get("security", {})
-    if not sec.get("enabled", True):
+        await ctx.send(embed=embed)
         return
-    if member.id == guild.owner_id or str(member.id) in [str(x) for x in sec.get("whitelist_users", [])]:
+    matched = [f"`!{c[0]}`: {c[2]}" for c in COMMAND_DEFINITIONS if c[1] == section.lower()]
+    if not matched:
+        await ctx.send("القسم غير موجود. اكتب `!help` لعرض الأقسام.")
         return
-    if any(str(r.id) in [str(x) for x in sec.get("whitelist_roles", [])] for r in member.roles):
+    await ctx.send(f"**أوامر قسم {section}:**\n" + "\n".join(matched[:25]))
+
+
+@bot.command(name="ban")
+@commands.has_permissions(ban_members=True)
+async def cmd_ban(ctx: commands.Context, member: discord.Member, *, reason: str = "مخالفة القوانين") -> None:
+    await member.ban(reason=reason)
+    log_event(str(ctx.guild.id), "penalties", f"حظر {member}", reason, str(ctx.author.id))
+    await bot.send_log(ctx.guild, "penalties", "إجراء حظر (Ban)", f"العضو: {member} (`{member.id}`)\nبواسطة: {ctx.author.mention}\nالسبب: {reason}", 0xEF4444)
+    await ctx.send(f"تم حظر {member.mention} — السبب: {reason}")
+
+
+@bot.command(name="kick")
+@commands.has_permissions(kick_members=True)
+async def cmd_kick(ctx: commands.Context, member: discord.Member, *, reason: str = "مخالفة القوانين") -> None:
+    await member.kick(reason=reason)
+    log_event(str(ctx.guild.id), "penalties", f"طرد {member}", reason, str(ctx.author.id))
+    await bot.send_log(ctx.guild, "penalties", "إجراء طرد (Kick)", f"العضو: {member} (`{member.id}`)\nبواسطة: {ctx.author.mention}\nالسبب: {reason}", 0xF59E0B)
+    await ctx.send(f"تم طرد {member.mention} — السبب: {reason}")
+
+
+@bot.command(name="timeout")
+@commands.has_permissions(moderate_members=True)
+async def cmd_timeout(ctx: commands.Context, member: discord.Member, minutes: int = 10, *, reason: str = "مخالفة") -> None:
+    await member.timeout(datetime.timedelta(minutes=max(1, minutes)), reason=reason)
+    log_event(str(ctx.guild.id), "penalties", f"تايم أوت {member} ({minutes}د)", reason, str(ctx.author.id))
+    await bot.send_log(ctx.guild, "penalties", "إجراء تايم أوت", f"العضو: {member.mention}\nالمدة: {minutes} دقيقة\nالسبب: {reason}", 0xF59E0B)
+    await ctx.send(f"تم تطبيق التايم أوت على {member.mention} لمدة {minutes} دقيقة.")
+
+
+@bot.command(name="clear")
+@commands.has_permissions(manage_messages=True)
+async def cmd_clear(ctx: commands.Context, amount: int = 10) -> None:
+    deleted = await ctx.channel.purge(limit=min(max(1, amount), 100) + 1)
+    await ctx.send(f"تم مسح {max(0, len(deleted) - 1)} رسالة.", delete_after=4)
+
+
+@bot.command(name="userinfo")
+async def cmd_userinfo(ctx: commands.Context, member: discord.Member | None = None) -> None:
+    target = member or ctx.author
+    embed = discord.Embed(title=f"معلومات العضو • {target}", color=0x2B2D31)
+    embed.add_field(name="المعرف ID", value=str(target.id))
+    embed.add_field(name="تاريخ دخول السيرفر", value=str(target.joined_at)[:10] if target.joined_at else "غير متوفر")
+    embed.add_field(name="أعلى رتبة", value=target.top_role.mention)
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="serverinfo")
+async def cmd_serverinfo(ctx: commands.Context) -> None:
+    g = ctx.guild
+    embed = discord.Embed(title=f"معلومات السيرفر • {g.name}", color=0x2B2D31)
+    embed.add_field(name="المعرف ID", value=str(g.id))
+    embed.add_field(name="عدد الأعضاء", value=str(g.member_count))
+    embed.add_field(name="عدد الرتب", value=str(len(g.roles)))
+    await ctx.send(embed=embed)
+
+
+@bot.command(name="points")
+async def cmd_points(ctx: commands.Context, member: discord.Member | None = None) -> None:
+    target = member or ctx.author
+    pts = adjust_staff_points(str(ctx.guild.id), str(target.id), 0, "استعلام نقاط", str(ctx.author.id))
+    await ctx.send(f"رصيد نقاط {target.mention}: **{pts}** نقطة.")
+
+
+@bot.command(name="addpoints")
+@commands.has_permissions(administrator=True)
+async def cmd_addpoints(ctx: commands.Context, member: discord.Member, delta: int, *, reason: str = "إنجاز إداري") -> None:
+    pts = adjust_staff_points(str(ctx.guild.id), str(member.id), delta, reason, str(ctx.author.id))
+    log_event(str(ctx.guild.id), "points", f"تعديل نقاط {member} ({delta:+d})", reason, str(ctx.author.id))
+    await bot.send_log(ctx.guild, "points", "تعديل نقاط إداري", f"الإداري: {member.mention}\nالتغيير: `{delta:+d}`\nالسبب: {reason}\nالرصيد الحالي: **{pts}**")
+    await ctx.send(f"تم تحديث نقاط {member.mention} إلى **{pts}** نقطة.")
+
+
+@bot.command(name="apply")
+async def cmd_apply(ctx: commands.Context, app_index: int = 1) -> None:
+    cfg = get_guild_config(str(ctx.guild.id), ctx.guild.name)
+    apps = [a for a in cfg.get("applications", []) if a.get("enabled", True)]
+    if not apps or app_index < 1 or app_index > len(apps):
+        await ctx.send("لا يوجد نموذج تقديم متاح بهذا الرقم حالياً.")
         return
-
-    punishment = sec.get("punishment", "strip_roles")
-    try:
-        if punishment == "ban" and member < guild.me.top_role:
-            await member.ban(reason=f"NEXO Security: {reason}")
-        elif punishment == "kick" and member < guild.me.top_role:
-            await member.kick(reason=f"NEXO Security: {reason}")
-        elif punishment == "timeout":
-            await member.timeout(discord.utils.utcnow() + timedelta(minutes=30), reason=f"NEXO Security: {reason}")
-        else:
-            for r in member.roles:
-                if not r.is_default() and not r.managed and r < guild.me.top_role:
-                    if r.permissions.administrator or r.permissions.manage_channels or r.permissions.manage_roles or r.permissions.ban_members:
-                        await member.remove_roles(r, reason=f"NEXO Security: {reason}")
-    except Exception:
-        pass
-
-    log_event(guild.id, "security", "تدخل نظام الحماية", reason, str(member.id))
-    await dispatch_log(
-        guild,
-        "security",
-        "🛡️ تنبيه نظام الحماية — NEXO SECURITY",
-        f"**المنفذ:** {member.mention} (`{member.id}`)\n**السبب:** {reason}\n**الإجراء المتخذ:** `{punishment}`",
-        discord.Color.red()
+    chosen = apps[app_index - 1]
+    answers: dict[str, str] = {}
+    await ctx.send(f"بدء التقديم على **{chosen['title']}**. أجب على كل سؤال خلال 60 ثانية:")
+    for q in chosen.get("questions", []):
+        prompt = f"**{q['text']}** {'(أجب بـ نعم أو لا)' if q.get('type') == 'yes_no' else ''}"
+        await ctx.send(prompt)
+        try:
+            reply = await bot.wait_for(
+                "message",
+                timeout=60.0,
+                check=lambda m: m.author.id == ctx.author.id and m.channel.id == ctx.channel.id,
+            )
+            answers[q["text"]] = reply.content.strip()
+        except asyncio.TimeoutError:
+            await ctx.send("انتهى وقت الإجابة، تم إلغاء التقديم.")
+            return
+    sub_id = create_application_submission(
+        str(ctx.guild.id), chosen["id"], chosen["title"], str(ctx.author.id), str(ctx.author), answers
     )
+    log_event(str(ctx.guild.id), "applications", f"تقديم جديد #{sub_id} ({chosen['title']})", f"المتقدم: <@{ctx.author.id}>", str(ctx.author.id))
+    await bot.send_log(ctx.guild, "applications", f"طلب تقديم جديد #{sub_id}", f"النموذج: **{chosen['title']}**\nالمتقدم: {ctx.author.mention}")
+    await ctx.send(f"تم إرسال طلبك بنجاح برقم **#{sub_id}**.")
+
+
+@bot.command(name="join")
+async def cmd_join_event(ctx: commands.Context, event_id: str) -> None:
+    cfg = get_guild_config(str(ctx.guild.id), ctx.guild.name)
+    ev = next((e for e in cfg.get("events", []) if str(e.get("id")) == event_id), None)
+    if not ev:
+        await ctx.send("لم يتم العثور على فعالية بهذا المعرف.")
+        return
+    add_event_participant(str(ctx.guild.id), event_id, str(ctx.author.id), str(ctx.author), 0)
+    log_event(str(ctx.guild.id), "events", f"انضمام {ctx.author} للفعالية {ev['title']}", "", str(ctx.author.id))
+    await ctx.send(f"تم تسجيل مشاركتك في فعالية **{ev['title']}**.")
+
 
 @bot.event
-async def on_message(message: discord.Message):
-    if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.MissingPermissions):
+        await ctx.send("ليس لديك الصلاحية المطلوبة لاستخدام هذا الأمر.")
+    elif isinstance(error, commands.CommandNotFound):
         return
+    else:
+        await ctx.send(f"تعذر تنفيذ الأمر: {error}")
 
-    cfg = get_guild_config(message.guild.id, message.guild.name)
-    sec = cfg.get("security", {})
 
-    # 1. حماية الدردشة والسبام والروابط والكلمات الممنوعة
-    if sec.get("enabled", True) and not message.author.guild_permissions.administrator:
-        content_lower = message.content.lower()
-        for bw in sec.get("banned_words", []):
-            if bw and bw.lower() in content_lower:
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
-                return
-
-        if sec.get("anti_links", True) and re.search(r"(https?://|discord\.gg/)", content_lower):
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            return
-
-        if sec.get("anti_mass_mention", True) and (len(message.mentions) >= 5 or message.mention_everyone):
-            try:
-                await message.delete()
-            except Exception:
-                pass
-            await _execute_security_action(message.guild, message.author, "محاولة منشن جماعي")
-            return
-
-        if sec.get("anti_spam", True):
-            now = time.time()
-            dq = _spam_buckets[(message.guild.id, message.author.id)]
-            dq.append(now)
-            win = int(sec.get("spam_seconds", 6))
-            while dq and now - dq[0] > win:
-                dq.popleft()
-            if len(dq) >= int(sec.get("spam_limit", 5)):
-                dq.clear()
-                try:
-                    await message.delete()
-                except Exception:
-                    pass
-                await _execute_security_action(message.guild, message.author, "تكرار رسائل مفرط (Spam)")
-                return
-
-    # 2. نظام تغيير أسماء الأعضاء التلقائي
-    nick_cfg = cfg.get("nickname_system", {})
-    nick_ch = cfg.get("channels", {}).get("nickname_channel_id")
-    if nick_cfg.get("enabled", True) and nick_ch and str(message.channel.id) == str(nick_ch):
-        raw_name = message.content.strip()
-        try:
-            await message.delete()
-        except Exception:
-            pass
-        if nick_cfg.get("min_len", 2) <= len(raw_name) <= nick_cfg.get("max_len", 20):
-            if not any(fw.lower() in raw_name.lower() for fw in nick_cfg.get("forbidden_words", [])):
-                fmt = nick_cfg.get("format", "{tag} | {name}")
-                final_nick = fmt.replace("{tag}", nick_cfg.get("tag", "NX")).replace("{name}", raw_name)[:32]
-                try:
-                    await message.author.edit(nick=final_nick)
-                    r_id = cfg.get("roles", {}).get("nickname_role_id")
-                    if r_id and str(r_id).isdigit():
-                        role = message.guild.get_role(int(r_id))
-                        if role and role < message.guild.me.top_role:
-                            await message.author.add_roles(role)
-                    update_member_stat(message.guild.id, message.author.id, name_changes=1)
-                except Exception:
-                    pass
-        return
-
-    # 3. نظام المستويات والردود التلقائية والأوامر المخصصة
-    comm = cfg.get("community", {})
-    if comm.get("levels_enabled", True):
-        update_member_stat(message.guild.id, message.author.id, xp=int(comm.get("xp_per_message", 15)), messages=1)
-
-    auto_resp = comm.get("auto_responses", {})
-    if message.content.strip() in auto_resp:
-        await message.reply(auto_resp[message.content.strip()][:2000], mention_author=False)
-
-    pfx = cfg.get("prefix") or "!"
-    if message.content.startswith(pfx):
-        cmd_word = message.content[len(pfx):].strip().split()[0].lower() if len(message.content) > len(pfx) else ""
-        custom_cmds = cfg.get("commands_control", {}).get("custom_commands", {})
-        if cmd_word in custom_cmds:
-            return await message.channel.send(embed=make_embed(cfg, cmd_word, custom_cmds[cmd_word]))
-
-        aliases = cfg.get("commands_control", {}).get("command_aliases", {})
-        if cmd_word in aliases:
-            message.content = message.content.replace(f"{pfx}{cmd_word}", f"{pfx}{aliases[cmd_word]}", 1)
-
-    await bot.process_commands(message)
-
-@bot.event
-async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
-    guild = getattr(channel, "guild", None)
-    if not guild:
-        return
-    cfg = get_guild_config(guild.id, guild.name)
-    if not cfg.get("security", {}).get("anti_channel_nuke", True):
-        return
-    async for entry in guild.audit_logs(limit=2, action=discord.AuditLogAction.channel_delete):
-        if entry.user and not entry.user.bot:
-            member = guild.get_member(entry.user.id)
-            if member:
-                dq = _audit_buckets[(guild.id, member.id, "ch_del")]
-                now = time.time()
-                dq.append(now)
-                while dq and now - dq[0] > 12:
-                    dq.popleft()
-                if len(dq) >= int(cfg.get("security", {}).get("max_actions_window", 3)):
-                    dq.clear()
-                    await _execute_security_action(guild, member, "حذف قنوات بشكل متكرر")
-        break
-
-@bot.event
-async def on_guild_role_delete(role: discord.Role):
-    guild = role.guild
-    cfg = get_guild_config(guild.id, guild.name)
-    if not cfg.get("security", {}).get("anti_role_nuke", True):
-        return
-    async for entry in guild.audit_logs(limit=2, action=discord.AuditLogAction.role_delete):
-        if entry.user and not entry.user.bot:
-            member = guild.get_member(entry.user.id)
-            if member:
-                dq = _audit_buckets[(guild.id, member.id, "role_del")]
-                now = time.time()
-                dq.append(now)
-                while dq and now - dq[0] > 12:
-                    dq.popleft()
-                if len(dq) >= int(cfg.get("security", {}).get("max_actions_window", 3)):
-                    dq.clear()
-                    await _execute_security_action(guild, member, "حذف رتب بشكل متكرر")
-        break
-
-@bot.event
-async def on_member_join(member: discord.Member):
-    if member.bot:
-        cfg = get_guild_config(member.guild.id, member.guild.name)
-        if cfg.get("security", {}).get("anti_bot_webhook", True):
-            async for entry in member.guild.audit_logs(limit=2, action=discord.AuditLogAction.bot_add):
-                if entry.user:
-                    inviter = member.guild.get_member(entry.user.id)
-                    if inviter:
-                        await _execute_security_action(member.guild, inviter, f"إضافة بوت غير مصرح: {member.name}")
-                break
-        return
-
-    cfg = get_guild_config(member.guild.id, member.guild.name)
-    comm = cfg.get("community", {})
-    w_ch_id = cfg.get("channels", {}).get("welcome_channel_id")
-    if comm.get("welcome_enabled", True) and w_ch_id and str(w_ch_id).isdigit():
-        ch = member.guild.get_channel(int(w_ch_id))
-        if ch:
-            txt = comm.get("welcome_message", "أهلاً بك {user}").replace("{user}", member.mention).replace("{guild}", member.guild.name).replace("{count}", str(member.guild.member_count))
-            await ch.send(embed=make_embed(cfg, "ترحيب جديد", txt))
-
-@bot.event
-async def on_ready():
-    init_db()
-    register_all_catalog_commands(bot)
-    bot.add_view(TicketControlView())
-    for g in bot.guilds:
-        bot.add_view(TicketPanelView(g))
-    print(f"[NEXO SYSTEM] Bot is online as {bot.user} across {len(bot.guilds)} guilds.")
+def run_discord_bot() -> None:
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
+    bot.run(token)
