@@ -3,7 +3,7 @@ import re
 from threading import Thread
 import discord
 from discord.ext import commands
-from flask import Flask, render_template
+from flask import Flask
 
 from config_manager import (
     DEFAULT_PREFIXES,
@@ -24,8 +24,9 @@ from applications_verify import (
     register_applications_verify,
 )
 from tickets_system import (
-    TicketControlView,
-    TicketOpenView,
+    ClosedTicketActionsView,
+    TicketCenterView,
+    TicketClaimAndManageView,
     register_tickets_system,
 )
 
@@ -149,7 +150,6 @@ class TextOrIdSettingModal(discord.ui.Modal):
             if k and v:
                 cfg.setdefault("custom_aliases", {})[k] = v
         elif self.mode == "points_cfg":
-            # مثال: ticket=1,apply_accept=1,warn=1,timeout=1,ban=2,jail=2
             pts = cfg.get("points_config", {})
             for part in raw.split(","):
                 if "=" in part:
@@ -161,7 +161,6 @@ class TextOrIdSettingModal(discord.ui.Modal):
                         pass
             cfg["points_config"] = pts
         elif self.mode == "promotion_tiers":
-            # مثال: 123456789012345678:40:المستوى الأول, 987654321098765432:80:المستوى الثاني
             tiers = []
             for entry in raw.split(","):
                 chunks = [c.strip() for c in entry.split(":")]
@@ -304,9 +303,10 @@ async def on_guild_join(guild: discord.Guild):
 async def on_ready():
     await restore_backups_on_start(bot)
     bot.add_view(ApplicationStartView(bot))
-    bot.add_view(TicketControlView(bot))
+    bot.add_view(TicketClaimAndManageView(bot))
+    bot.add_view(ClosedTicketActionsView(bot))
     for g in bot.guilds:
-        bot.add_view(TicketOpenView(bot, g))
+        bot.add_view(TicketCenterView(bot, g))
         cfg = get_guild_config(g)
         if cfg.get("bot_nick") and g.me and g.me.nick != cfg["bot_nick"]:
             try:
@@ -333,7 +333,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return render_template("index.html")
+    return "Bot is running", 200
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
