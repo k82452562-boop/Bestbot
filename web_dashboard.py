@@ -116,17 +116,24 @@ def _get_authorized_guilds() -> list[dict[str, Any]]:
         access = cfg.get("dashboard_access", {})
         allowed_users = [str(x) for x in access.get("allowed_users", [])]
         if is_admin or (uid and uid in allowed_users):
-            online_cnt = (
-                sum(1 for m in d_guild.members if m.status != discord.Status.offline)
-                if hasattr(d_guild, "members")
-                else 0
+            cached_members = list(getattr(d_guild, "members", []) or [])
+            # Discord's guild member_count is the authoritative total when available.
+            # Fall back to the local cache only if Discord has not supplied it.
+            total_members = getattr(d_guild, "member_count", None)
+            if total_members is None:
+                total_members = len(cached_members)
+            else:
+                total_members = max(int(total_members), len(cached_members))
+            online_cnt = sum(
+                1 for m in cached_members
+                if getattr(m, "status", discord.Status.offline) != discord.Status.offline
             )
             icon_url = str(d_guild.icon.url) if getattr(d_guild, "icon", None) else ""
             result.append({
                 "id": gid,
                 "name": d_guild.name,
                 "icon_url": icon_url,
-                "member_count": d_guild.member_count or 0,
+                "member_count": total_members,
                 "online_count": online_cnt,
                 "bot_connected": True,
                 "is_admin": is_admin,
@@ -896,7 +903,9 @@ DASHBOARD_TEMPLATE_HEAD = """
         stBot.innerText = connected ? 'يعمل' : 'غير متصل';
         stBot.className = 'st-pill ' + (connected ? 'st-ok' : 'st-stop');
       }
-      document.getElementById('ov-ping').innerText = connected ? `${pingMs || 0}ms` : '—';
+      document.getElementById('ov-ping').innerText = connected
+        ? (pingMs !== null && pingMs !== undefined ? `${pingMs}ms` : 'جاري قياس الاتصال…')
+        : '—';
       document.getElementById('ov-uptime').innerText = uptimeStr || (connected ? 'نشط' : 'غير متصل');
     }
 
@@ -937,7 +946,7 @@ DASHBOARD_TEMPLATE_HEAD = """
           permLbl.innerText = 'الصلاحية: ' + (meta.perm_label || 'مصرح') + (isConnected ? '' : ' • البوت غير متصل');
         }
         document.getElementById('ov-mem').innerText = `${meta.member_count || 0} (${meta.online_count || 0})`;
-        setBotStatusUI(isConnected, meta.ping_ms || 0, meta.uptime_str || '');
+        setBotStatusUI(isConnected, meta.ping_ms, meta.uptime_str || '');
 
         document.getElementById('ov-events').innerHTML = (ov.recent_logs || []).slice(0, 8).map(x =>
           `<div class="item-row"><span>[${x.category}] ${x.action}</span><span class="badge">${x.created_at || ''}</span></div>`
@@ -1692,7 +1701,14 @@ def api_guild(guild_id: str):
         and getattr(bot_instance, "is_ready", lambda: False)()
         and not getattr(bot_instance, "is_closed", lambda: False)()
     )
-    ping_ms = round(bot_instance.latency * 1000, 1) if bot_connected and getattr(bot_instance, "latency", None) is not None else 0
+    latency_seconds = getattr(bot_instance, "latency", None) if bot_connected else None
+    # discord.py reports 0 before a heartbeat round-trip has been measured.
+    # Return null in that case rather than presenting a misleading 0ms.
+    ping_ms = (
+        max(1, round(float(latency_seconds) * 1000, 1))
+        if latency_seconds is not None and float(latency_seconds) > 0
+        else None
+    )
     up_sec = int(time.time() - SERVER_START_TS)
     up_str = f"{up_sec // 3600}h {(up_sec % 3600) // 60}m"
 
