@@ -1,40 +1,15 @@
-import datetime
 import json
 import os
-import shutil
 import sqlite3
 from typing import Any
 
 DB_PATH = os.getenv("NEXO_DB_PATH", "nexo_system.db")
-BACKUP_DIR = os.getenv("NEXO_BACKUP_DIR", "nexo_backups")
 
 DEFAULT_GUILD_CONFIG: dict[str, Any] = {
     "prefix": "!",
-    "language": "ar",
-    "channel_languages": {},
-    "favorite_guild": False,
-    "favorite_pages": ["overview", "tickets", "security"],
     "embed_color": "#2B2D31",
     "embed_footer": "NEXO SYSTEM • Enterprise Management",
     "embed_thumbnail": "",
-    "channels": {
-        "logs": "",
-        "announcements": "",
-        "applications": "",
-        "tickets": "",
-        "admin_requests": "",
-        "reports": "",
-        "welcome": "",
-        "voice_waiting": "",
-        "voice_category": "",
-    },
-    "roles": {
-        "admin": "",
-        "moderator": "",
-        "helper": "",
-        "muted": "",
-        "emergency_lock": [],
-    },
     "dashboard_access": {
         "allowed_users": [],
         "allowed_roles": [],
@@ -45,40 +20,21 @@ DEFAULT_GUILD_CONFIG: dict[str, Any] = {
             "can_edit_promotions": True,
             "can_edit_events": True,
             "can_edit_logs": True,
-            "can_edit_settings": True,
-            "can_use_automation": True,
         },
     },
     "security": {
         "enabled": True,
         "anti_nuke": True,
-        "anti_spam": True,
-        "anti_flood": True,
-        "anti_suspicious_accounts": True,
-        "min_account_age_days": 3,
-        "account_shield_wait_minutes": 0,
-        "anti_suspicious_links": True,
-        "anti_mass_mention": True,
         "anti_channel_nuke": True,
         "anti_role_nuke": True,
+        "anti_bot_webhook": True,
+        "anti_spam": True,
+        "anti_mass_mention": True,
+        "anti_suspicious_links": True,
         "audit_watch": True,
-        "simulation_mode": False,
-        "emergency_lock": {
-            "active": False,
-            "reason": "",
-            "duration_minutes": 30,
-            "locked_by": "",
-            "unlocked_by": "",
-            "started_at": "",
-        },
         "punishment": "strip_roles",
-        "punishment_duration_minutes": 15,
         "max_actions_window": 3,
-        "filter_rules": [],
         "banned_words": [],
-        "banned_domains": [],
-        "exempt_channels": [],
-        "exempt_roles": [],
         "whitelist_users": [],
         "whitelist_roles": [],
     },
@@ -98,13 +54,6 @@ DEFAULT_GUILD_CONFIG: dict[str, Any] = {
         "channels": "",
         "general": "",
     },
-    "reports": {
-        "auto_daily": False,
-        "auto_weekly": False,
-        "auto_monthly": False,
-        "report_channel_id": "",
-        "newspaper_channel_id": "",
-    },
     "promotions": {
         "points_per_ticket": 2,
         "points_per_apply": 2,
@@ -122,71 +71,20 @@ DEFAULT_GUILD_CONFIG: dict[str, Any] = {
             "category_id": "",
             "log_channel_id": "",
             "staff_role_ids": [],
-            "first_response_minutes": 15,
-            "max_open_per_user": 2,
-            "priority": "normal",
-            "enabled": True,
-            "all_sections": True,
-            "sections": [],
+            "can_claim": True,
+            "can_close": True,
             "welcome_message": "مرحباً بك في تذكرة الدعم الفني، سيقوم فريق الإدارة بخدمتك قريباً.",
-            "close_message": "تم إغلاق التذكرة، شكراً لتواصلك معنا.",
-            "rating_message": "يرجى تقييم الخدمة من 1 إلى 5 نجوم.",
-            "buttons": [
-                "استلام التذكرة",
-                "تحويل التذكرة",
-                "إضافة عضو",
-                "تصعيد التذكرة",
-                "إغلاق التذكرة",
-            ],
+            "buttons": ["استلام التذكرة", "إضافة عضو", "إغلاق وحفظ المحادثة"],
         }
     ],
-    "voice_queue": {
-        "enabled": False,
-        "waiting_channel_id": "",
-        "helper_role_ids": [],
-        "auto_create_rooms": True,
-        "welcome_text": "تم استقبالك في طابور الدعم الصوتي، سيقوم أحد المساعدين بالانضمام إليك.",
-    },
     "applications": [],
-    "admin_requests": [
-        {"id": "req_leave", "label": "طلب إجازة", "emoji": "🌴", "role_ids": [], "enabled": True},
-        {"id": "req_resign", "label": "طلب استقالة", "emoji": "📄", "role_ids": [], "enabled": True},
-        {"id": "req_promo", "label": "طلب ترقية", "emoji": "⬆️", "role_ids": [], "enabled": True},
-        {"id": "req_excuse", "label": "طلب عذر غياب", "emoji": "📝", "role_ids": [], "enabled": True},
-        {"id": "req_absence", "label": "طلب غياب", "emoji": "⏳", "role_ids": [], "enabled": True},
-        {"id": "req_role_change", "label": "طلب تغيير رتبة", "emoji": "🎖️", "role_ids": [], "enabled": True},
-        {"id": "req_help", "label": "طلب مساعدة", "emoji": "🆘", "role_ids": [], "enabled": True},
-    ],
     "events": [],
     "community": {
         "welcome_enabled": False,
         "welcome_channel_id": "",
         "welcome_message": "أهلاً بك {user} في {guild} — نحن الآن {count} عضو.",
-        "leave_enabled": False,
-        "leave_channel_id": "",
-        "leave_message": "غادر {user} السيرفر.",
         "levels_enabled": True,
         "xp_per_message": 15,
-        "xp_cooldown_seconds": 30,
-        "excluded_channels": [],
-        "excluded_roles": [],
-        "level_roles": {},
-        "level_up_message": "مبارك {user}، وصلت إلى المستوى **{level}**!",
-    },
-    "templates": [],
-    "automations": [],
-    "alerts": {
-        "bot_down": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 300, "mention_everyone": False, "dm_user_id": ""},
-        "send_failed": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 120, "mention_everyone": False, "dm_user_id": ""},
-        "api_error": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 180, "mention_everyone": False, "dm_user_id": ""},
-        "security": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 60, "mention_everyone": False, "dm_user_id": ""},
-        "applications": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 60, "mention_everyone": False, "dm_user_id": ""},
-        "tickets": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 60, "mention_everyone": False, "dm_user_id": ""},
-        "admin_requests": {"enabled": True, "channel_id": "", "role_ids": [], "cooldown_sec": 60, "mention_everyone": False, "dm_user_id": ""},
-    },
-    "backup_settings": {
-        "daily_enabled": True,
-        "retention_days": 14,
     },
     "commands_control": {
         "disabled_commands": [],
@@ -212,7 +110,6 @@ def _deep_merge(base: dict, override: dict) -> dict:
 
 
 def init_db() -> None:
-    os.makedirs(BACKUP_DIR, exist_ok=True)
     with _connect() as conn:
         conn.executescript(
             """
@@ -272,12 +169,6 @@ def init_db() -> None:
                 channel_id TEXT DEFAULT '',
                 opener_id TEXT NOT NULL,
                 claimed_by TEXT DEFAULT '',
-                escalated INTEGER DEFAULT 0,
-                dormant INTEGER DEFAULT 0,
-                is_test INTEGER DEFAULT 0,
-                rating INTEGER DEFAULT 0,
-                close_reason TEXT DEFAULT '',
-                messages_count INTEGER DEFAULT 0,
                 status TEXT DEFAULT 'open',
                 transcript_text TEXT DEFAULT '',
                 created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
@@ -311,98 +202,10 @@ def init_db() -> None:
                 xp INTEGER DEFAULT 0,
                 level INTEGER DEFAULT 1,
                 messages_count INTEGER DEFAULT 0,
-                last_msg_ts REAL DEFAULT 0,
                 PRIMARY KEY(guild_id, user_id)
-            );
-
-            CREATE TABLE IF NOT EXISTS punishments_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                target_user_id TEXT NOT NULL,
-                actor_id TEXT NOT NULL,
-                punishment_type TEXT NOT NULL,
-                duration_minutes INTEGER DEFAULT 0,
-                reason TEXT DEFAULT '',
-                active INTEGER DEFAULT 1,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS reports_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                reporter_id TEXT NOT NULL,
-                target_id TEXT DEFAULT '',
-                category TEXT DEFAULT 'عام',
-                description TEXT NOT NULL,
-                assignee_id TEXT DEFAULT '',
-                status TEXT DEFAULT 'open',
-                resolution_note TEXT DEFAULT '',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS admin_requests_log (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                request_type TEXT NOT NULL,
-                requester_id TEXT NOT NULL,
-                details TEXT NOT NULL,
-                status TEXT DEFAULT 'pending',
-                reviewer_id TEXT DEFAULT '',
-                note TEXT DEFAULT '',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS voice_sessions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                helper_id TEXT DEFAULT '',
-                status TEXT DEFAULT 'waiting',
-                wait_seconds INTEGER DEFAULT 0,
-                handle_seconds INTEGER DEFAULT 0,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS dispatch_history (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                dispatch_type TEXT NOT NULL,
-                target_info TEXT NOT NULL,
-                summary TEXT NOT NULL,
-                actor_id TEXT DEFAULT 'dashboard',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS time_machine_backups (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                snapshot_json TEXT NOT NULL,
-                roles_count INTEGER DEFAULT 0,
-                channels_count INTEGER DEFAULT 0,
-                size_bytes INTEGER DEFAULT 0,
-                label TEXT DEFAULT 'daily',
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-            );
-
-            CREATE TABLE IF NOT EXISTS member_notes (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                guild_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                author_id TEXT NOT NULL,
-                note TEXT NOT NULL,
-                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
             );
             """
         )
-
-
-def backup_database_file() -> str:
-    os.makedirs(BACKUP_DIR, exist_ok=True)
-    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
-    dest = os.path.join(BACKUP_DIR, f"nexo_db_{ts}.sqlite3")
-    if os.path.exists(DB_PATH):
-        shutil.copy2(DB_PATH, dest)
-    return dest
 
 
 def get_guild_config(guild_id: str, guild_name: str = "") -> dict[str, Any]:
@@ -577,45 +380,12 @@ def add_message_xp(guild_id: str, user_id: str, xp_gain: int = 15) -> dict[str, 
         return {"xp": xp, "level": level, "messages_count": msgs}
 
 
-def create_time_machine_snapshot(guild_id: str, guild_name: str, roles_data: list[dict], channels_data: list[dict], label: str = "manual") -> int:
-    cfg = get_guild_config(guild_id, guild_name)
-    snapshot = {
-        "guild_id": str(guild_id),
-        "guild_name": guild_name,
-        "config": cfg,
-        "roles": roles_data,
-        "channels": channels_data,
-    }
-    raw = json.dumps(snapshot, ensure_ascii=False)
-    size_b = len(raw.encode("utf-8"))
-    with _connect() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO time_machine_backups (guild_id, snapshot_json, roles_count, channels_count, size_bytes, label)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (str(guild_id), raw, len(roles_data), len(channels_data), size_b, label),
-        )
-        # الإبقاء على أحدث 30 نسخة وضمان حفظ فترة 14 يوماً على الأقل
-        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
-        conn.execute(
-            """
-            DELETE FROM time_machine_backups
-            WHERE guild_id = ?
-              AND created_at < ?
-              AND id NOT IN (SELECT id FROM time_machine_backups WHERE guild_id = ? ORDER BY id DESC LIMIT 14)
-            """,
-            (str(guild_id), cutoff, str(guild_id)),
-        )
-        return int(cur.lastrowid)
-
-
 def get_guild_overview(guild_id: str) -> dict[str, Any]:
     gid = str(guild_id)
     with _connect() as conn:
-        tickets_total = conn.execute("SELECT COUNT(*) AS c FROM tickets_log WHERE guild_id = ? AND is_test = 0", (gid,)).fetchone()["c"]
+        tickets_total = conn.execute("SELECT COUNT(*) AS c FROM tickets_log WHERE guild_id = ?", (gid,)).fetchone()["c"]
         tickets_open = conn.execute(
-            "SELECT COUNT(*) AS c FROM tickets_log WHERE guild_id = ? AND status = 'open' AND is_test = 0", (gid,)
+            "SELECT COUNT(*) AS c FROM tickets_log WHERE guild_id = ? AND status = 'open'", (gid,)
         ).fetchone()["c"]
         apps_total = conn.execute("SELECT COUNT(*) AS c FROM application_submissions WHERE guild_id = ?", (gid,)).fetchone()["c"]
         apps_pending = conn.execute(
@@ -627,32 +397,56 @@ def get_guild_overview(guild_id: str) -> dict[str, Any]:
         security_logs = conn.execute(
             "SELECT COUNT(*) AS c FROM audit_logs WHERE guild_id = ? AND category = 'security'", (gid,)
         ).fetchone()["c"]
-        warns_total = conn.execute(
-            "SELECT COUNT(*) AS c FROM punishments_log WHERE guild_id = ? AND punishment_type = 'warn'", (gid,)
-        ).fetchone()["c"]
-        bans_total = conn.execute(
-            "SELECT COUNT(*) AS c FROM punishments_log WHERE guild_id = ? AND punishment_type = 'ban'", (gid,)
-        ).fetchone()["c"]
-        msgs_total = conn.execute(
-            "SELECT COALESCE(SUM(messages_count), 0) AS s FROM member_levels WHERE guild_id = ?", (gid,)
-        ).fetchone()["s"]
 
-        staff_rows = [dict(r) for r in conn.execute("SELECT * FROM staff_records WHERE guild_id = ? ORDER BY points DESC", (gid,)).fetchall()]
-        point_rows = [dict(r) for r in conn.execute("SELECT * FROM point_history WHERE guild_id = ? ORDER BY id DESC LIMIT 40", (gid,)).fetchall()]
-        app_subs = [dict(r) for r in conn.execute("SELECT * FROM application_submissions WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        tickets_rows = [dict(r) for r in conn.execute("SELECT * FROM tickets_log WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        participants_rows = [dict(r) for r in conn.execute("SELECT * FROM event_participants WHERE guild_id = ? ORDER BY id DESC LIMIT 100", (gid,)).fetchall()]
-        punishments = [dict(r) for r in conn.execute("SELECT * FROM punishments_log WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        reports = [dict(r) for r in conn.execute("SELECT * FROM reports_log WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        admin_reqs = [dict(r) for r in conn.execute("SELECT * FROM admin_requests_log WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        voice_sess = [dict(r) for r in conn.execute("SELECT * FROM voice_sessions WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        dispatches = [dict(r) for r in conn.execute("SELECT * FROM dispatch_history WHERE guild_id = ? ORDER BY id DESC LIMIT 50", (gid,)).fetchall()]
-        backups = [
-            {k: v for k, v in dict(r).items() if k != "snapshot_json"}
-            for r in conn.execute("SELECT * FROM time_machine_backups WHERE guild_id = ? ORDER BY id DESC LIMIT 20", (gid,)).fetchall()
+        staff_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM staff_records WHERE guild_id = ? ORDER BY points DESC, tickets_handled DESC",
+                (gid,),
+            ).fetchall()
         ]
-        recent_logs = [dict(r) for r in conn.execute("SELECT * FROM audit_logs WHERE guild_id = ? ORDER BY id DESC LIMIT 80", (gid,)).fetchall()]
-        top_members = [dict(r) for r in conn.execute("SELECT * FROM member_levels WHERE guild_id = ? ORDER BY xp DESC LIMIT 15", (gid,)).fetchall()]
+        point_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM point_history WHERE guild_id = ? ORDER BY id DESC LIMIT 40",
+                (gid,),
+            ).fetchall()
+        ]
+        app_subs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM application_submissions WHERE guild_id = ? ORDER BY id DESC LIMIT 50",
+                (gid,),
+            ).fetchall()
+        ]
+        tickets_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM tickets_log WHERE guild_id = ? ORDER BY id DESC LIMIT 50",
+                (gid,),
+            ).fetchall()
+        ]
+        participants_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM event_participants WHERE guild_id = ? ORDER BY id DESC LIMIT 100",
+                (gid,),
+            ).fetchall()
+        ]
+        recent_logs = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM audit_logs WHERE guild_id = ? ORDER BY id DESC LIMIT 60",
+                (gid,),
+            ).fetchall()
+        ]
+        top_members = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM member_levels WHERE guild_id = ? ORDER BY xp DESC LIMIT 10",
+                (gid,),
+            ).fetchall()
+        ]
 
     return {
         "tickets_total": int(tickets_total),
@@ -661,20 +455,11 @@ def get_guild_overview(guild_id: str) -> dict[str, Any]:
         "apps_pending": int(apps_pending),
         "promotions_total": int(promo_logs),
         "security_incidents": int(security_logs),
-        "warns_total": int(warns_total),
-        "bans_total": int(bans_total),
-        "messages_total": int(msgs_total),
         "staff": staff_rows,
         "point_history": point_rows,
         "submissions": app_subs,
         "tickets": tickets_rows,
         "event_participants": participants_rows,
-        "punishments": punishments,
-        "reports": reports,
-        "admin_requests": admin_reqs,
-        "voice_sessions": voice_sess,
-        "dispatches": dispatches,
-        "backups": backups,
         "recent_logs": recent_logs,
         "top_members": top_members,
     }
