@@ -7,6 +7,7 @@ from typing import Any
 
 import discord
 from discord.ext import commands, tasks
+from discord import app_commands
 
 from commands_catalog import CATEGORIES, COMMAND_DEFINITIONS
 from database import (
@@ -21,7 +22,6 @@ from database import (
     log_event,
     save_guild_config,
 )
-from web_dashboard import NEXO_LOGO_SVG, run_web_server, set_bot_instance
 
 BOT_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DEFAULT_PREFIX = "."
@@ -32,11 +32,19 @@ intents.members = True
 intents.guilds = True
 intents.voice_states = True
 
-bot = commands.Bot(command_prefix=DEFAULT_PREFIX, intents=intents, help_command=None)
+def resolve_prefix(bot_instance, message):
+    if message.guild:
+        try:
+            return str(get_guild_config(str(message.guild.id), message.guild.name).get("prefix", DEFAULT_PREFIX))
+        except Exception:
+            pass
+    return DEFAULT_PREFIX
+
+bot = commands.Bot(command_prefix=resolve_prefix, intents=intents, help_command=None)
 
 
 def _schedule_coro(coro) -> None:
-    """Schedule a coroutine on the bot loop, including calls originating in Flask's thread."""
+    """Schedule a coroutine safely on the bot event loop."""
     try:
         loop = bot.loop
         if loop and loop.is_running():
@@ -48,7 +56,6 @@ def _schedule_coro(coro) -> None:
         coro.close()
     except Exception:
         pass
-set_bot_instance(bot)
 
 _spam_tracker: dict[tuple[str, str], list[float]] = {}
 _nuke_tracker: dict[tuple[str, str], list[float]] = {}
@@ -367,9 +374,110 @@ class AdminRequestModal(discord.ui.Modal):
         await interaction.response.send_message(f"تم إرسال طلبك (**#{req_id}**) إلى الإدارة.", ephemeral=True)
 
 
+
+class GuildConfigModal(discord.ui.Modal):
+    def __init__(self, section: str, guild: discord.Guild):
+        self.section = section
+        self.guild_id = str(guild.id)
+        self.guild_name = guild.name
+        cfg = get_guild_config(self.guild_id, self.guild_name)
+        if section == "roles":
+            super().__init__(title="إعداد رتب النظام")
+            self.admin = discord.ui.TextInput(label="رتبة الإدارة (ID)", default=str(cfg.get("roles", {}).get("admin", "")), required=False, max_length=25)
+            self.moderator = discord.ui.TextInput(label="رتبة الإشراف (ID)", default=str(cfg.get("roles", {}).get("moderator", "")), required=False, max_length=25)
+            self.helper = discord.ui.TextInput(label="رتبة المساعدة (ID)", default=str(cfg.get("roles", {}).get("helper", "")), required=False, max_length=25)
+            for item in (self.admin, self.moderator, self.helper): self.add_item(item)
+        elif section == "channels":
+            super().__init__(title="إعداد رومات النظام")
+            self.logs = discord.ui.TextInput(label="روم السجلات العام (ID)", default=str(cfg.get("channels", {}).get("logs", "")), required=False, max_length=25)
+            self.tickets = discord.ui.TextInput(label="روم التذاكر (ID)", default=str(cfg.get("channels", {}).get("tickets", "")), required=False, max_length=25)
+            self.applications = discord.ui.TextInput(label="روم التقديمات (ID)", default=str(cfg.get("channels", {}).get("applications", "")), required=False, max_length=25)
+            self.announcements = discord.ui.TextInput(label="روم الإعلانات (ID)", default=str(cfg.get("channels", {}).get("announcements", "")), required=False, max_length=25)
+            for item in (self.logs, self.tickets, self.applications, self.announcements): self.add_item(item)
+        elif section == "general":
+            super().__init__(title="الإعدادات العامة")
+            self.prefix = discord.ui.TextInput(label="بادئة الأوامر", default=str(cfg.get("prefix", ".")), required=True, max_length=3)
+            self.footer = discord.ui.TextInput(label="تذييل رسائل البوت", default=str(cfg.get("embed_footer", "NEXO SYSTEM")), required=False, max_length=100)
+            self.language = discord.ui.TextInput(label="اللغة (ar أو en)", default=str(cfg.get("language", "ar")), required=True, max_length=2)
+            for item in (self.prefix, self.footer, self.language): self.add_item(item)
+        else:
+            super().__init__(title="إعداد الحماية")
+            sec = cfg.get("security", {})
+            self.min_age = discord.ui.TextInput(label="أقل عمر للحساب بالأيام (0 لتعطيل الفحص)", default=str(sec.get("min_account_age_days", 3)), required=True, max_length=3)
+            self.max_actions = discord.ui.TextInput(label="حد الإجراءات خلال نافذة الحماية", default=str(sec.get("max_actions_window", 3)), required=True, max_length=3)
+            self.add_item(self.min_age); self.add_item(self.max_actions)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        cfg = get_guild_config(self.guild_id, self.guild_name)
+        if self.section == "roles":
+            vals = {"admin": self.admin.value.strip(), "moderator": self.moderator.value.strip(), "helper": self.helper.value.strip()}
+            if any(v and not v.isdigit() for v in vals.values()):
+                await interaction.response.send_message("تأكد أن جميع معرفات الرتب أرقام صحيحة.", ephemeral=True); return
+            cfg["roles"].update(vals)
+        elif self.section == "channels":
+            vals = {"logs": self.logs.value.strip(), "tickets": self.tickets.value.strip(), "applications": self.applications.value.strip(), "announcements": self.announcements.value.strip()}
+            if any(v and not v.isdigit() for v in vals.values()):
+                await interaction.response.send_message("تأكد أن جميع معرفات الرومات أرقام صحيحة.", ephemeral=True); return
+            cfg["channels"].update(vals)
+        elif self.section == "general":
+            if self.language.value.strip().lower() not in ("ar", "en"):
+                await interaction.response.send_message("اللغة يجب أن تكون ar أو en.", ephemeral=True); return
+            cfg["prefix"] = self.prefix.value.strip()
+            cfg["embed_footer"] = self.footer.value.strip() or "NEXO SYSTEM"
+            cfg["language"] = self.language.value.strip().lower()
+        else:
+            try:
+                age, actions = int(self.min_age.value), int(self.max_actions.value)
+                if not (0 <= age <= 3650 and 1 <= actions <= 100): raise ValueError
+            except ValueError:
+                await interaction.response.send_message("أدخل أرقامًا صحيحة ضمن الحدود الموضحة.", ephemeral=True); return
+            cfg["security"]["min_account_age_days"] = age
+            cfg["security"]["max_actions_window"] = actions
+        save_guild_config(self.guild_id, cfg, self.guild_name)
+        await interaction.response.send_message("تم حفظ الإعدادات في قاعدة بيانات هذا السيرفر.", ephemeral=True)
+
+
+class NexoSetupView(discord.ui.View):
+    def __init__(self, guild: discord.Guild):
+        super().__init__(timeout=300)
+        self.guild = guild
+
+    async def _open(self, interaction: discord.Interaction, section: str):
+        if not interaction.user.guild_permissions.manage_guild and not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("تحتاج صلاحية إدارة السيرفر لاستخدام إعدادات NEXO.", ephemeral=True); return
+        await interaction.response.send_modal(GuildConfigModal(section, self.guild))
+
+    @discord.ui.button(label="الرتب", style=discord.ButtonStyle.primary, emoji="🛡️", row=0)
+    async def roles(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "roles")
+    @discord.ui.button(label="الرومات", style=discord.ButtonStyle.primary, emoji="🗂️", row=0)
+    async def channels(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "channels")
+    @discord.ui.button(label="عام", style=discord.ButtonStyle.secondary, emoji="⚙️", row=1)
+    async def general(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "general")
+    @discord.ui.button(label="الحماية", style=discord.ButtonStyle.danger, emoji="🔒", row=1)
+    async def security(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "security")
+
+
+@bot.tree.command(name="setup", description="فتح لوحة إعدادات NEXO SYSTEM لهذا السيرفر")
+@app_commands.guild_only()
+@app_commands.checks.has_permissions(manage_guild=True)
+async def setup_command(interaction: discord.Interaction) -> None:
+    if not interaction.guild:
+        await interaction.response.send_message("هذا الأمر متاح داخل السيرفر فقط.", ephemeral=True); return
+    cfg = get_guild_config(str(interaction.guild.id), interaction.guild.name)
+    embed = discord.Embed(title="NEXO SYSTEM | لوحة التحكم", description="اختر القسم الذي تريد تعديله. تحفظ التغييرات تلقائيًا لهذا السيرفر فقط.", color=0x2B2D31)
+    embed.add_field(name="البادئة الحالية", value=f"`{cfg.get('prefix', '.')}`", inline=True)
+    embed.add_field(name="اللغة", value=f"`{cfg.get('language', 'ar')}`", inline=True)
+    embed.set_footer(text="NEXO SYSTEM • Discord Control Panel")
+    await interaction.response.send_message(embed=embed, view=NexoSetupView(interaction.guild), ephemeral=True)
+
+
 @bot.event
 async def on_ready() -> None:
     print(f"NEXO SYSTEM Bot logged in as {bot.user} ({bot.user.id})")
+    try:
+        await bot.tree.sync()
+    except Exception as exc:
+        print(f"Slash command sync failed: {exc}")
     if not daily_maintenance_task.is_running():
         daily_maintenance_task.start()
 
@@ -723,10 +831,6 @@ def main() -> None:
     if not BOT_TOKEN:
         raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
 
-    import threading
-
-    web_thread = threading.Thread(target=run_web_server, daemon=True)
-    web_thread.start()
     bot.run(BOT_TOKEN)
 
 
