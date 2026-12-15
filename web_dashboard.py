@@ -78,6 +78,8 @@ def _get_discord_guild(guild_id: str) -> Any:
         return None
     if getattr(bot_instance, "is_closed", lambda: False)():
         return None
+    if not getattr(bot_instance, "is_ready", lambda: False)():
+        return None
     return bot_instance.get_guild(int(guild_id))
 
 
@@ -1684,8 +1686,13 @@ def api_guild(guild_id: str):
 
     cfg = get_guild_config(guild_id, g_name)
     overview = get_guild_overview(guild_id)
-    bot_connected = bool(bot_instance and d_guild and not getattr(bot_instance, "is_closed", lambda: False)())
-    ping_ms = round(bot_instance.latency * 1000) if bot_connected and getattr(bot_instance, "latency", None) is not None else 0
+    bot_connected = bool(
+        bot_instance
+        and d_guild
+        and getattr(bot_instance, "is_ready", lambda: False)()
+        and not getattr(bot_instance, "is_closed", lambda: False)()
+    )
+    ping_ms = round(bot_instance.latency * 1000, 1) if bot_connected and getattr(bot_instance, "latency", None) is not None else 0
     up_sec = int(time.time() - SERVER_START_TS)
     up_str = f"{up_sec // 3600}h {(up_sec % 3600) // 60}m"
 

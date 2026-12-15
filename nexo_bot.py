@@ -23,7 +23,7 @@ from database import (
 )
 from web_dashboard import NEXO_LOGO_SVG, run_web_server, set_bot_instance
 
-BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
+BOT_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DEFAULT_PREFIX = "!"
 
 intents = discord.Intents.default()
