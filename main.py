@@ -1,26 +1,15 @@
 import os
-from threading import Thread
+from dotenv import load_dotenv
+load_dotenv()
 
-from nexo_bot import bot
-from web_dashboard import run_web_server, set_bot_instance
-from database import init_db
-
-TOKEN = os.getenv("DISCORD_TOKEN", "")
-
-
-def main() -> None:
-    if not TOKEN:
-        raise RuntimeError("DISCORD_TOKEN غير مضبوط في متغيرات البيئة.")
-
-    # Ensure all tables exist before either the dashboard or bot accesses them.
-    init_db()
-    set_bot_instance(bot)
-
-    web_thread = Thread(target=run_web_server, daemon=True)
-    web_thread.start()
-
-    bot.run(TOKEN)
-
+from nexo_bot import main as run_bot
 
 if __name__ == "__main__":
-    main()
+    if not os.getenv("DISCORD_TOKEN", "").strip():
+        raise RuntimeError("DISCORD_TOKEN is missing.")
+    secret = os.getenv("FLASK_SECRET_KEY") or os.getenv("SESSION_SECRET") or ""
+    if len(secret) < 32:
+        raise RuntimeError("Set FLASK_SECRET_KEY to a random value of at least 32 characters.")
+    if not os.getenv("DISCORD_CLIENT_SECRET", "").strip():
+        raise RuntimeError("DISCORD_CLIENT_SECRET is missing.")
+    run_bot()
