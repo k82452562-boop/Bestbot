@@ -37,6 +37,10 @@ def is_staff_member(member: discord.Member, cfg: dict[str, Any]) -> bool:
         rid = str(cfg.get("roles", {}).get(key, ""))
         if rid.isdigit():
             role_ids.add(rid)
+    for ticket_type in cfg.get("ticket_types", []):
+        for rid in ticket_type.get("staff_role_ids", []):
+            if str(rid).isdigit():
+                role_ids.add(str(rid))
     return any(str(r.id) in role_ids for r in member.roles) or member.guild_permissions.administrator
 
 

@@ -260,11 +260,18 @@ class TicketControlView(discord.ui.View):
 
     @discord.ui.button(label="تصعيد التذكرة", style=discord.ButtonStyle.secondary, custom_id="nx_tkt_esc")
     async def escalate(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return await interaction.response.send_message("هذا الإجراء متاح داخل السيرفر فقط.", ephemeral=True)
+        cfg = get_guild_config(self.guild_id, interaction.guild.name)
+        if not is_staff_member(interaction.user, cfg):
+            return await interaction.response.send_message("تصعيد التذكرة متاح لطاقم الإدارة فقط.", ephemeral=True)
         with _connect() as conn:
-            conn.execute(
-                "UPDATE tickets_log SET escalated = 1 WHERE id = ? AND guild_id = ?",
+            cur = conn.execute(
+                "UPDATE tickets_log SET escalated = 1 WHERE id = ? AND guild_id = ? AND status = 'open'",
                 (self.ticket_id, self.guild_id),
             )
+        if cur.rowcount != 1:
+            return await interaction.response.send_message("التذكرة غير موجودة أو مغلقة.", ephemeral=True)
         await interaction.response.send_message(f"تم تصعيد التذكرة بواسطة {interaction.user.mention}.")
 
     @discord.ui.button(label="إغلاق التذكرة", style=discord.ButtonStyle.danger, custom_id="nx_tkt_close")
@@ -282,6 +289,11 @@ class TicketControlView(discord.ui.View):
             row = conn.execute("SELECT * FROM tickets_log WHERE id = ? AND guild_id = ?", (self.ticket_id, self.guild_id)).fetchone()
             if not row or (not self.is_test and row["status"] != "open"):
                 return await interaction.response.send_message("هذه التذكرة مغلقة مسبقاً أو غير موجودة.", ephemeral=True)
+            cfg = get_guild_config(self.guild_id, interaction.guild.name)
+            is_staff = isinstance(interaction.user, discord.Member) and is_staff_member(interaction.user, cfg)
+            is_opener = str(row["opener_id"]) == str(interaction.user.id)
+            if not (is_staff or is_opener):
+                return await interaction.response.send_message("إغلاق التذكرة متاح لصاحبها أو لطاقم الإدارة فقط.", ephemeral=True)
             if self.is_test:
                 conn.execute("DELETE FROM tickets_log WHERE id = ? AND guild_id = ?", (self.ticket_id, self.guild_id))
             else:
@@ -394,66 +406,128 @@ class AdminRequestModal(discord.ui.Modal):
 
 
 
-class GuildConfigModal(discord.ui.Modal):
-    def __init__(self, section: str, guild: discord.Guild):
-        self.section = section
+class SetupRoleSelect(discord.ui.RoleSelect):
+    def __init__(self, guild: discord.Guild, key: str, label: str, *, multiple: bool = False, row: int = 0):
+        super().__init__(placeholder=label, min_values=0, max_values=(10 if multiple else 1), row=row)
         self.guild_id = str(guild.id)
         self.guild_name = guild.name
-        cfg = get_guild_config(self.guild_id, self.guild_name)
-        if section == "roles":
-            super().__init__(title="إعداد رتب النظام")
-            self.admin = discord.ui.TextInput(label="رتبة الإدارة (ID)", default=str(cfg.get("roles", {}).get("admin", "")), required=False, max_length=25)
-            self.moderator = discord.ui.TextInput(label="رتبة الإشراف (ID)", default=str(cfg.get("roles", {}).get("moderator", "")), required=False, max_length=25)
-            self.helper = discord.ui.TextInput(label="رتبة المساعدة (ID)", default=str(cfg.get("roles", {}).get("helper", "")), required=False, max_length=25)
-            for item in (self.admin, self.moderator, self.helper): self.add_item(item)
-        elif section == "channels":
-            super().__init__(title="إعداد رومات النظام")
-            self.logs = discord.ui.TextInput(label="روم السجلات العام (ID)", default=str(cfg.get("channels", {}).get("logs", "")), required=False, max_length=25)
-            self.tickets = discord.ui.TextInput(label="روم التذاكر (ID)", default=str(cfg.get("channels", {}).get("tickets", "")), required=False, max_length=25)
-            self.applications = discord.ui.TextInput(label="روم التقديمات (ID)", default=str(cfg.get("channels", {}).get("applications", "")), required=False, max_length=25)
-            self.announcements = discord.ui.TextInput(label="روم الإعلانات (ID)", default=str(cfg.get("channels", {}).get("announcements", "")), required=False, max_length=25)
-            for item in (self.logs, self.tickets, self.applications, self.announcements): self.add_item(item)
-        elif section == "general":
-            super().__init__(title="الإعدادات العامة")
-            self.prefix = discord.ui.TextInput(label="بادئة الأوامر", default=str(cfg.get("prefix", ".")), required=True, max_length=3)
-            self.footer = discord.ui.TextInput(label="تذييل رسائل البوت", default=str(cfg.get("embed_footer", "NEXO SYSTEM")), required=False, max_length=100)
-            self.language = discord.ui.TextInput(label="اللغة (ar أو en)", default=str(cfg.get("language", "ar")), required=True, max_length=2)
-            for item in (self.prefix, self.footer, self.language): self.add_item(item)
-        else:
-            super().__init__(title="إعداد الحماية")
-            sec = cfg.get("security", {})
-            self.min_age = discord.ui.TextInput(label="أقل عمر للحساب بالأيام (0 لتعطيل الفحص)", default=str(sec.get("min_account_age_days", 3)), required=True, max_length=3)
-            self.max_actions = discord.ui.TextInput(label="حد الإجراءات خلال نافذة الحماية", default=str(sec.get("max_actions_window", 3)), required=True, max_length=3)
-            self.add_item(self.min_age); self.add_item(self.max_actions)
+        self.key = key
+        self.multiple = multiple
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
+    async def callback(self, interaction: discord.Interaction) -> None:
         cfg = get_guild_config(self.guild_id, self.guild_name)
-        if self.section == "roles":
-            vals = {"admin": self.admin.value.strip(), "moderator": self.moderator.value.strip(), "helper": self.helper.value.strip()}
-            if any(v and not v.isdigit() for v in vals.values()):
-                await interaction.response.send_message("تأكد أن جميع معرفات الرتب أرقام صحيحة.", ephemeral=True); return
-            cfg["roles"].update(vals)
-        elif self.section == "channels":
-            vals = {"logs": self.logs.value.strip(), "tickets": self.tickets.value.strip(), "applications": self.applications.value.strip(), "announcements": self.announcements.value.strip()}
-            if any(v and not v.isdigit() for v in vals.values()):
-                await interaction.response.send_message("تأكد أن جميع معرفات الرومات أرقام صحيحة.", ephemeral=True); return
-            cfg["channels"].update(vals)
-        elif self.section == "general":
-            if self.language.value.strip().lower() not in ("ar", "en"):
-                await interaction.response.send_message("اللغة يجب أن تكون ar أو en.", ephemeral=True); return
-            cfg["prefix"] = self.prefix.value.strip()
-            cfg["embed_footer"] = self.footer.value.strip() or "NEXO SYSTEM"
-            cfg["language"] = self.language.value.strip().lower()
+        selected = [str(r.id) for r in self.values]
+        if self.key == 'ticket_staff':
+            ticket_types = cfg.setdefault('ticket_types', [{}])
+            if not ticket_types:
+                ticket_types.append({'id': 'support', 'name': 'الدعم الفني', 'staff_role_ids': []})
+            ticket_types[0]['staff_role_ids'] = selected
         else:
-            try:
-                age, actions = int(self.min_age.value), int(self.max_actions.value)
-                if not (0 <= age <= 3650 and 1 <= actions <= 100): raise ValueError
-            except ValueError:
-                await interaction.response.send_message("أدخل أرقامًا صحيحة ضمن الحدود الموضحة.", ephemeral=True); return
-            cfg["security"]["min_account_age_days"] = age
-            cfg["security"]["max_actions_window"] = actions
+            cfg.setdefault('roles', {})[self.key] = selected[0] if selected else ''
         save_guild_config(self.guild_id, cfg, self.guild_name)
-        await interaction.response.send_message("تم حفظ الإعدادات في قاعدة بيانات هذا السيرفر.", ephemeral=True)
+        names = '، '.join(r.name for r in self.values) if self.values else 'لم يتم اختيار رتبة'
+        await interaction.response.send_message(f'تم حفظ الاختيار: **{names}**', ephemeral=True)
+
+
+class SetupChannelSelect(discord.ui.ChannelSelect):
+    def __init__(self, guild: discord.Guild, key: str, label: str, *, categories: bool = False, row: int = 0):
+        types = [discord.ChannelType.category] if categories else [discord.ChannelType.text]
+        super().__init__(placeholder=label, min_values=0, max_values=1, channel_types=types, row=row)
+        self.guild_id = str(guild.id)
+        self.guild_name = guild.name
+        self.key = key
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        cfg = get_guild_config(self.guild_id, self.guild_name)
+        selected = self.values[0] if self.values else None
+        value = str(selected.id) if selected else ''
+        if self.key == 'ticket_category':
+            tickets = cfg.setdefault('ticket_types', [{}])
+            if not tickets:
+                tickets.append({'id': 'support', 'name': 'الدعم الفني'})
+            tickets[0]['category_id'] = value
+        elif self.key == 'ticket_log':
+            tickets = cfg.setdefault('ticket_types', [{}])
+            if not tickets:
+                tickets.append({'id': 'support', 'name': 'الدعم الفني'})
+            tickets[0]['log_channel_id'] = value
+        elif self.key in ('warn_logs', 'investigation', 'warning_forms', 'timeout_forms', 'timeout_logs'):
+            cfg.setdefault('moderation', {})[self.key] = value
+        else:
+            cfg.setdefault('channels', {})[self.key] = value
+        save_guild_config(self.guild_id, cfg, self.guild_name)
+        await interaction.response.send_message(
+            f'تم حفظ الروم: {selected.mention if selected else "تم إلغاء التحديد"}', ephemeral=True
+        )
+
+
+class SetupSelectView(discord.ui.View):
+    def __init__(self, guild: discord.Guild, kind: str):
+        super().__init__(timeout=180)
+        self.guild = guild
+        if kind == 'punishment_roles':
+            self.add_item(SetupRoleSelect(guild, 'warning', 'اختر الرتبة التي تُمنح عند التحذير', row=0))
+        elif kind == 'roles':
+            self.add_item(SetupRoleSelect(guild, 'admin', 'اختر رتبة الإدارة', row=0))
+            self.add_item(SetupRoleSelect(guild, 'moderator', 'اختر رتبة الإشراف', row=1))
+            self.add_item(SetupRoleSelect(guild, 'helper', 'اختر رتبة المساعدة', row=2))
+            self.add_item(SetupRoleSelect(guild, 'ticket_staff', 'اختر رتب طاقم التذاكر', multiple=True, row=3))
+        elif kind == 'moderation':
+            self.add_item(SetupChannelSelect(guild, 'warn_logs', 'اختر روم سجلات التحذيرات', row=0))
+            self.add_item(SetupChannelSelect(guild, 'investigation', 'اختر روم التحقيقات', row=1))
+            self.add_item(SetupChannelSelect(guild, 'warning_forms', 'اختر روم نماذج التحذيرات', row=2))
+            self.add_item(SetupChannelSelect(guild, 'timeout_forms', 'اختر روم نماذج الإسكات', row=3))
+            self.add_item(SetupChannelSelect(guild, 'timeout_logs', 'اختر روم سجلات الإسكات', row=4))
+        else:
+            self.add_item(SetupChannelSelect(guild, 'logs', 'اختر روم السجلات', row=0))
+            self.add_item(SetupChannelSelect(guild, 'tickets', 'اختر روم نشر لوحة التذاكر', row=1))
+            self.add_item(SetupChannelSelect(guild, 'ticket_category', 'اختر تصنيف التذاكر', categories=True, row=2))
+            self.add_item(SetupChannelSelect(guild, 'ticket_log', 'اختر روم سجلات التذاكر', row=3))
+            self.add_item(SetupChannelSelect(guild, 'applications', 'اختر روم التقديمات', row=4))
+
+
+class GeneralSettingsModal(discord.ui.Modal, title='الإعدادات العامة'):
+    def __init__(self, guild: discord.Guild):
+        super().__init__()
+        self.guild = guild
+        cfg = get_guild_config(str(guild.id), guild.name)
+        self.prefix = discord.ui.TextInput(label='بادئة الأوامر المختصرة', default=str(cfg.get('prefix', '.'))[:3], required=True, max_length=3)
+        self.footer = discord.ui.TextInput(label='النص أسفل رسائل البوت', default=str(cfg.get('embed_footer', 'NEXO SYSTEM'))[:100], required=False, max_length=100)
+        self.add_item(self.prefix)
+        self.add_item(self.footer)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        cfg = get_guild_config(str(self.guild.id), self.guild.name)
+        cfg['prefix'] = self.prefix.value.strip()
+        cfg['language'] = 'ar'
+        cfg['embed_footer'] = self.footer.value.strip() or 'NEXO SYSTEM'
+        save_guild_config(str(self.guild.id), cfg, self.guild.name)
+        await interaction.response.send_message('تم حفظ الإعدادات العامة باللغة العربية.', ephemeral=True)
+
+
+class SecuritySettingsModal(discord.ui.Modal, title='إعدادات الحماية'):
+    def __init__(self, guild: discord.Guild):
+        super().__init__()
+        self.guild = guild
+        cfg = get_guild_config(str(guild.id), guild.name)
+        sec = cfg.get('security', {})
+        self.age = discord.ui.TextInput(label='أقل عمر للحساب بالأيام (0 لإيقافه)', default=str(sec.get('min_account_age_days', 3)), required=True, max_length=4)
+        self.actions = discord.ui.TextInput(label='عدد الإجراءات المسموح خلال فترة الحماية', default=str(sec.get('max_actions_window', 3)), required=True, max_length=3)
+        self.add_item(self.age)
+        self.add_item(self.actions)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            age, actions = int(self.age.value), int(self.actions.value)
+            if not 0 <= age <= 3650 or not 1 <= actions <= 100:
+                raise ValueError
+        except ValueError:
+            return await interaction.response.send_message('تحقق من الأرقام: عمر الحساب من 0 إلى 3650، وعدد الإجراءات من 1 إلى 100.', ephemeral=True)
+        cfg = get_guild_config(str(self.guild.id), self.guild.name)
+        cfg.setdefault('security', {})['min_account_age_days'] = age
+        cfg['security']['max_actions_window'] = actions
+        save_guild_config(str(self.guild.id), cfg, self.guild.name)
+        await interaction.response.send_message('تم حفظ إعدادات الحماية.', ephemeral=True)
 
 
 class NexoSetupView(discord.ui.View):
@@ -461,32 +535,51 @@ class NexoSetupView(discord.ui.View):
         super().__init__(timeout=300)
         self.guild = guild
 
-    async def _open(self, interaction: discord.Interaction, section: str):
+    async def _open(self, interaction: discord.Interaction, kind: str):
         if not interaction.user.guild_permissions.manage_guild and not interaction.user.guild_permissions.administrator:
-            await interaction.response.send_message("تحتاج صلاحية إدارة السيرفر لاستخدام إعدادات NEXO.", ephemeral=True); return
-        await interaction.response.send_modal(GuildConfigModal(section, self.guild))
+            return await interaction.response.send_message('تحتاج صلاحية إدارة السيرفر لاستخدام الإعدادات.', ephemeral=True)
+        title = 'اختر الرتب من القائمة' if kind == 'roles' else 'اختر الرومات والتصنيفات من القائمة'
+        await interaction.response.send_message(title, view=SetupSelectView(self.guild, kind), ephemeral=True)
 
-    @discord.ui.button(label="الرتب", style=discord.ButtonStyle.primary, emoji="🛡️", row=0)
-    async def roles(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "roles")
-    @discord.ui.button(label="الرومات", style=discord.ButtonStyle.primary, emoji="🗂️", row=0)
-    async def channels(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "channels")
-    @discord.ui.button(label="عام", style=discord.ButtonStyle.secondary, emoji="⚙️", row=1)
-    async def general(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "general")
-    @discord.ui.button(label="الحماية", style=discord.ButtonStyle.danger, emoji="🔒", row=1)
-    async def security(self, interaction: discord.Interaction, button: discord.ui.Button): await self._open(interaction, "security")
+    @discord.ui.button(label='إعداد الرتب', style=discord.ButtonStyle.primary, emoji='🛡️', row=0)
+    async def roles(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'roles')
+
+    @discord.ui.button(label='إعداد الرومات', style=discord.ButtonStyle.primary, emoji='🗂️', row=0)
+    async def channels(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'channels')
+
+    @discord.ui.button(label='الإعدادات العامة', style=discord.ButtonStyle.secondary, emoji='⚙️', row=1)
+    async def general(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'general')
+
+    @discord.ui.button(label='الحماية', style=discord.ButtonStyle.danger, emoji='🔒', row=1)
+    async def security(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'security')
+
+    @discord.ui.button(label='التحذيرات والتحقيقات', style=discord.ButtonStyle.secondary, emoji='📝', row=2)
+    async def moderation(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'moderation')
+
+    @discord.ui.button(label='رتبة التحذير', style=discord.ButtonStyle.secondary, emoji='⚠️', row=2)
+    async def warning_role(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._open(interaction, 'punishment_roles')
 
 
-@bot.tree.command(name="setup", description="فتح لوحة إعدادات NEXO SYSTEM لهذا السيرفر")
+@bot.tree.command(name='setup', description='إعداد البوت من قوائم الرتب والرومات')
 @app_commands.guild_only()
 @app_commands.checks.has_permissions(manage_guild=True)
 async def setup_command(interaction: discord.Interaction) -> None:
     if not interaction.guild:
-        await interaction.response.send_message("هذا الأمر متاح داخل السيرفر فقط.", ephemeral=True); return
+        return await interaction.response.send_message('هذا الأمر متاح داخل السيرفر فقط.', ephemeral=True)
     cfg = get_guild_config(str(interaction.guild.id), interaction.guild.name)
-    embed = discord.Embed(title="NEXO SYSTEM | لوحة التحكم", description="اختر القسم الذي تريد تعديله. تحفظ التغييرات تلقائيًا لهذا السيرفر فقط.", color=0x2B2D31)
-    embed.add_field(name="البادئة الحالية", value=f"`{cfg.get('prefix', '.')}`", inline=True)
-    embed.add_field(name="اللغة", value=f"`{cfg.get('language', 'ar')}`", inline=True)
-    embed.set_footer(text="NEXO SYSTEM • Discord Control Panel")
+    embed = discord.Embed(
+        title='إعداد NEXO SYSTEM',
+        description='اختر القسم، ثم اختر الرتب والرومات من القوائم. لن تحتاج إلى نسخ أي معرّفات أو كتابة أكواد. تحفظ الإعدادات لهذا السيرفر فقط.',
+        color=0x2B2D31,
+    )
+    embed.add_field(name='حالة الإعداد', value=f"رتبة الإدارة: {'محددة' if cfg.get('roles', {}).get('admin') else 'غير محددة'}\nروم السجلات: {'محدد' if cfg.get('channels', {}).get('logs') else 'غير محدد'}", inline=False)
+    embed.set_footer(text='NEXO SYSTEM | لوحة إعداد السيرفر')
     await interaction.response.send_message(embed=embed, view=NexoSetupView(interaction.guild), ephemeral=True)
 
 
@@ -723,9 +816,17 @@ async def cmd_ticket(ctx: commands.Context, mode: str = "normal", *, reason: str
         )
         tid = int(cur.lastrowid)
 
-    welcome = (cfg.get("ticket_types") or [{}])[0].get("welcome_message", "مرحباً بك، سيقوم فريق الدعم بخدمتك.")
+    ticket_cfg = (cfg.get("ticket_types") or [{}])[0]
+    welcome = ticket_cfg.get("welcome_message", "مرحباً بك، سيقوم فريق الدعم بخدمتك.")
+    staff_roles = [ctx.guild.get_role(int(rid)) for rid in ticket_cfg.get("staff_role_ids", []) if str(rid).isdigit()]
+    staff_roles = [r for r in staff_roles if r is not None]
+    staff_ping = " ".join(r.mention for r in staff_roles) or "تنبيه: لم يتم تحديد رتب طاقم التذاكر من /setup."
     view = TicketControlView(gid, tid, is_test=is_test)
-    await ch.send(f"{ctx.author.mention}\n{welcome}\nالسبب: {reason}", view=view)
+    await ch.send(
+        f"{ctx.author.mention}\n{staff_ping}\n{welcome}\nالسبب: {reason}",
+        view=view,
+        allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False),
+    )
     await ctx.reply(f"تم إنشاء التذكرة {ch.mention}.", mention_author=False)
 
 
