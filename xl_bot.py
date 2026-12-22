@@ -51,6 +51,8 @@ def init_db():
         CREATE TABLE IF NOT EXISTS shortcuts (
           guild_id TEXT NOT NULL, alias TEXT NOT NULL, action TEXT NOT NULL,
           PRIMARY KEY(guild_id,alias));
+        CREATE TABLE IF NOT EXISTS account_name_settings (
+          guild_id TEXT PRIMARY KEY, channel_id TEXT, role_id TEXT);
         ''')
 
 
@@ -334,6 +336,60 @@ async def top_levels(interaction: discord.Interaction):
     await interaction.response.send_message(embed=embed)
 
 
+
+
+def get_account_name_settings(guild_id: int):
+    with db() as c:
+        return c.execute('SELECT * FROM account_name_settings WHERE guild_id=?',
+                         (str(guild_id),)).fetchone()
+
+
+@bot.tree.command(name='تحديد_روم_اسم_حسابك', description='تحديد الروم الذي يكتب فيه العضو اسمه ليصبح اسمه في السيرفر')
+@app_commands.describe(channel='الروم المخصص لكتابة اسم الحساب')
+async def set_account_name_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message('هذا الأمر داخل السيرفر فقط.', ephemeral=True)
+    if not (interaction.user.guild_permissions.manage_guild or interaction.user.guild_permissions.administrator):
+        return await interaction.response.send_message('تحتاج صلاحية Manage Server أو Administrator.', ephemeral=True)
+    with db() as c:
+        c.execute('''INSERT INTO account_name_settings(guild_id,channel_id,role_id) VALUES(?,?,NULL)
+                     ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id''',
+                  (str(interaction.guild.id), str(channel.id)))
+    await interaction.response.send_message(f'تم تحديد {channel.mention} رومًا لاسم الحساب.', ephemeral=True)
+
+
+@bot.tree.command(name='تحديد_رتبه_اسم_حسابك', description='تحديد الرتبة التي يحصل عليها العضو عند كتابة اسمه')
+@app_commands.describe(role='الرتبة التي يحصل عليها العضو')
+async def set_account_name_role(interaction: discord.Interaction, role: discord.Role):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message('هذا الأمر داخل السيرفر فقط.', ephemeral=True)
+    if not (interaction.user.guild_permissions.manage_roles or interaction.user.guild_permissions.administrator):
+        return await interaction.response.send_message('تحتاج صلاحية Manage Roles أو Administrator.', ephemeral=True)
+    me = interaction.guild.me
+    if role.is_default() or role.managed or (me and role >= me.top_role):
+        return await interaction.response.send_message('لا يمكن للبوت إعطاء هذه الرتبة؛ ارفع رتبة البوت فوقها.', ephemeral=True)
+    with db() as c:
+        c.execute('''INSERT INTO account_name_settings(guild_id,channel_id,role_id) VALUES(?,NULL,?)
+                     ON CONFLICT(guild_id) DO UPDATE SET role_id=excluded.role_id''',
+                  (str(interaction.guild.id), str(role.id)))
+    await interaction.response.send_message(f'تم تحديد رتبة {role.mention}.', ephemeral=True)
+
+
+@bot.tree.command(name='الشعار', description='إرسال اسمك بجانب شعار السيرفر')
+async def server_logo(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message('هذا الأمر داخل السيرفر فقط.', ephemeral=True)
+    embed = discord.Embed(
+        description=f'**{discord.utils.escape_markdown(interaction.user.display_name)} | شعار السيرفر**',
+        color=DARK
+    )
+    if interaction.guild.icon:
+        embed.set_thumbnail(url=interaction.guild.icon.url)
+    else:
+        embed.description += '\\n*لا توجد صورة شعار مضافة للسيرفر حالياً.*'
+    await interaction.response.send_message(embed=embed)
+
+
 SHORTCUT_COMMANDS = {
     'سجن': 'سجن', 'اخراج': 'اخراج', 'تايم': 'تايم', 'فك_تايم': 'فك_تايم',
     'باند': 'باند', 'فك_باند': 'فك_باند', 'say': 'say', 'top': 'top'
@@ -433,6 +489,35 @@ async def execute_shortcut(message: discord.Message, command_name: str, raw_args
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
+        return
+    settings = get_account_name_settings(message.guild.id)
+    if settings and settings['channel_id'] and str(message.channel.id) == settings['channel_id']:
+        nickname = message.content.strip()
+        if not nickname:
+            await message.reply('اكتب الاسم الذي تريد استخدامه في السيرفر.', mention_author=False, delete_after=8)
+            return
+        if len(nickname) > 32:
+            await message.reply('الاسم طويل؛ الحد الأقصى 32 حرفاً.', mention_author=False, delete_after=8)
+            return
+        if not isinstance(message.author, discord.Member):
+            return
+        try:
+            await message.author.edit(nick=nickname, reason='XL account-name channel')
+            result = f'تم تعيين اسمك إلى **{discord.utils.escape_markdown(nickname)}**.'
+            if settings['role_id']:
+                role = message.guild.get_role(int(settings['role_id']))
+                me = message.guild.me
+                if role and not role.managed and me and role < me.top_role:
+                    if role not in message.author.roles:
+                        await message.author.add_roles(role, reason='XL account-name role')
+                    result += f' وتم منحك رتبة {role.mention}.'
+                else:
+                    result += ' لكن تعذر منح الرتبة المحددة؛ تحقق من وجودها وترتيب رتب البوت.'
+            await message.reply(result, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+        except discord.Forbidden:
+            await message.reply('تعذر تغيير اسمك أو منحك الرتبة. تحقق من صلاحيات البوت وترتيب الرتب.', mention_author=False)
+        except discord.HTTPException:
+            await message.reply('حدث خطأ أثناء تحديث الاسم أو الرتبة. حاول مرة أخرى.', mention_author=False)
         return
     # اختصارات فعلية: تنفذ أمر السلاش المرتبط مع تمرير الخيارات بعد الاختصار.
     if message.content and not message.content.startswith(('!', '/', '.')):
