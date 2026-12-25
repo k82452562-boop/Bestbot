@@ -15,6 +15,8 @@ DB_PATH = os.getenv('XL_DATABASE_PATH', 'xl_data.sqlite3')
 ROLE_LOG_CHANNEL_ID = 1583896717315805306
 PRISON_ROLE_ID = 1583896466496159814
 LEVEL_CHANNEL_ID = 1583896581692981370
+BOT_OWNER_ID = 391638472022163456
+AFK_VOICE_STATUS = 'الي يطرد البوت ببنده'
 DARK = 0x5865F2
 
 intents = discord.Intents.default()
@@ -53,6 +55,8 @@ def init_db():
           PRIMARY KEY(guild_id,alias));
         CREATE TABLE IF NOT EXISTS account_name_settings (
           guild_id TEXT PRIMARY KEY, channel_id TEXT, role_id TEXT);
+        CREATE TABLE IF NOT EXISTS afk_voice_settings (
+          guild_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, owner_id TEXT NOT NULL);
         ''')
 
 
@@ -615,6 +619,166 @@ async def on_member_join(member: discord.Member):
         pass
 
 
+
+def get_afk_voice_channel_id(guild_id: int) -> Optional[int]:
+    with db() as c:
+        row = c.execute(
+            'SELECT channel_id FROM afk_voice_settings WHERE guild_id=?',
+            (str(guild_id),)
+        ).fetchone()
+    return int(row['channel_id']) if row else None
+
+
+async def set_voice_channel_status(channel: discord.VoiceChannel, status: str):
+    route = discord.http.Route(
+        'PUT', '/channels/{channel_id}/voice-status', channel_id=channel.id
+    )
+    await bot.http.request(route, json={'status': status})
+
+
+async def connect_to_afk_channel(guild: discord.Guild) -> bool:
+    channel_id = get_afk_voice_channel_id(guild.id)
+    if not channel_id:
+        return False
+    channel = guild.get_channel(channel_id)
+    if not isinstance(channel, discord.VoiceChannel):
+        print(f'AFK voice channel {channel_id} is missing or is not a voice channel.')
+        return False
+    me = guild.me
+    permissions = channel.permissions_for(me) if me else None
+    if not permissions or not permissions.connect:
+        print(f'AFK: missing CONNECT permission in voice channel {channel_id}.')
+        return False
+    voice_client = guild.voice_client
+    try:
+        if voice_client and voice_client.is_connected():
+            if voice_client.channel and voice_client.channel.id != channel.id:
+                await voice_client.move_to(channel)
+        else:
+            if voice_client:
+                try:
+                    await voice_client.disconnect(force=True)
+                except (discord.HTTPException, discord.ClientException):
+                    pass
+            await channel.connect(reconnect=True, timeout=30, self_deaf=True)
+        return True
+    except (discord.HTTPException, discord.ClientException, asyncio.TimeoutError) as exc:
+        print(f'AFK voice reconnect failed in guild {guild.id}: {exc}')
+        return False
+
+
+_afk_reconnect_tasks: dict[int, asyncio.Task] = {}
+
+
+def schedule_afk_reconnect(guild: discord.Guild):
+    existing = _afk_reconnect_tasks.get(guild.id)
+    if existing and not existing.done():
+        return
+
+    async def reconnect_loop():
+        try:
+            while get_afk_voice_channel_id(guild.id):
+                if await connect_to_afk_channel(guild):
+                    return
+                await asyncio.sleep(15)
+        finally:
+            _afk_reconnect_tasks.pop(guild.id, None)
+
+    _afk_reconnect_tasks[guild.id] = asyncio.create_task(reconnect_loop())
+
+
+@bot.tree.command(name='afk', description='إبقاء البوت في روم صوتي محدد بشكل دائم')
+@app_commands.describe(channel='الروم الصوتي الذي تريد أن يبقى البوت فيه')
+async def afk_voice(interaction: discord.Interaction, channel: discord.VoiceChannel):
+    if interaction.user.id != BOT_OWNER_ID:
+        return await interaction.response.send_message(
+            'هذا الأمر مخصص لمالك البوت فقط.', ephemeral=True
+        )
+    if not interaction.guild:
+        return await interaction.response.send_message(
+            'استخدم الأمر داخل السيرفر الذي يحتوي على الروم الصوتي.', ephemeral=True
+        )
+    permissions = channel.permissions_for(interaction.guild.me)
+    if not permissions.view_channel or not permissions.connect:
+        return await interaction.response.send_message(
+            'البوت يحتاج صلاحية View Channel وConnect في الروم المحدد.', ephemeral=True
+        )
+    with db() as c:
+        c.execute(
+            "INSERT INTO afk_voice_settings(guild_id,channel_id,owner_id) VALUES(?,?,?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET "
+            "channel_id=excluded.channel_id, owner_id=excluded.owner_id",
+            (str(interaction.guild.id), str(channel.id), str(interaction.user.id))
+        )
+    await interaction.response.defer(ephemeral=True)
+    try:
+        await set_voice_channel_status(channel, AFK_VOICE_STATUS)
+        status_result = 'وتم تحديث استاتس الروم.'
+    except discord.HTTPException as exc:
+        status_result = (
+            'لكن تعذر تحديث استاتس الروم؛ تأكد من صلاحية '
+            '`Set Voice Channel Status`'
+            + (f' (HTTP {exc.status}).' if getattr(exc, 'status', None) else '.')
+        )
+    connected = await connect_to_afk_channel(interaction.guild)
+    if connected:
+        await interaction.followup.send(
+            f'تم تفعيل نظام AFK في {channel.mention}.\n'
+            f'{status_result}\nسيحاول البوت العودة تلقائياً إذا انقطع أو تم نقله.',
+            ephemeral=True
+        )
+    else:
+        schedule_afk_reconnect(interaction.guild)
+        await interaction.followup.send(
+            f'تم حفظ {channel.mention} كالروم الدائم، لكن تعذر الاتصال الآن. '
+            f'سيعيد البوت المحاولة تلقائياً كل 15 ثانية.\n{status_result}',
+            ephemeral=True
+        )
+
+
+@bot.tree.command(name='afk_ايقاف', description='إيقاف نظام البقاء في الروم الصوتي')
+async def stop_afk_voice(interaction: discord.Interaction):
+    if interaction.user.id != BOT_OWNER_ID:
+        return await interaction.response.send_message(
+            'هذا الأمر مخصص لمالك البوت فقط.', ephemeral=True
+        )
+    if not interaction.guild:
+        return await interaction.response.send_message(
+            'استخدم الأمر داخل السيرفر.', ephemeral=True
+        )
+    with db() as c:
+        c.execute('DELETE FROM afk_voice_settings WHERE guild_id=?',
+                  (str(interaction.guild.id),))
+    task = _afk_reconnect_tasks.pop(interaction.guild.id, None)
+    if task and not task.done():
+        task.cancel()
+    voice_client = interaction.guild.voice_client
+    if voice_client:
+        try:
+            await voice_client.disconnect(force=True)
+        except discord.HTTPException:
+            pass
+    await interaction.response.send_message(
+        'تم إيقاف نظام AFK وفصل البوت من الروم الصوتي.', ephemeral=True
+    )
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member,
+                                before: discord.VoiceState,
+                                after: discord.VoiceState):
+    if bot.user and member.id == bot.user.id:
+        target_id = get_afk_voice_channel_id(member.guild.id)
+        if target_id and (after.channel is None or after.channel.id != target_id):
+            channel = member.guild.get_channel(target_id)
+            if isinstance(channel, discord.VoiceChannel):
+                try:
+                    await set_voice_channel_status(channel, AFK_VOICE_STATUS)
+                except discord.HTTPException as exc:
+                    print(f'AFK status update failed in guild {member.guild.id}: {exc}')
+            schedule_afk_reconnect(member.guild)
+
+
 @bot.event
 async def on_ready():
     if not restore_expired_timeouts.is_running():
@@ -624,6 +788,10 @@ async def on_ready():
         print(f'XL bot ready as {bot.user}; synced {len(synced)} commands')
     except Exception as exc:
         print(f'Command sync failed: {exc}')
+
+    for guild in bot.guilds:
+        if get_afk_voice_channel_id(guild.id):
+            schedule_afk_reconnect(guild)
 
 
 def main():
