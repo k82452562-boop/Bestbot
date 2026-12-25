@@ -17,6 +17,7 @@ PRISON_ROLE_ID = 1583896466496159814
 LEVEL_CHANNEL_ID = 1583896581692981370
 BOT_OWNER_ID = 391638472022163456
 AFK_VOICE_STATUS = 'الي يطرد البوت ببنده'
+ROLE_MANAGER_ROLE_ID = 1583896324573757694
 DARK = 0x5865F2
 
 intents = discord.Intents.default()
@@ -307,6 +308,178 @@ async def unban_member(interaction: discord.Interaction, user_id: str):
         await interaction.response.send_message('هذا المستخدم غير موجود في قائمة المحظورين.', ephemeral=True)
     except discord.HTTPException as exc:
         await interaction.response.send_message(f'تعذر فك الحظر: {exc}', ephemeral=True)
+
+
+
+# إدارة الرتب: يسمح فقط لحامل الرتبة المحددة أو لمن لديه Administrator.
+def role_manager_allowed(member: discord.Member) -> bool:
+    return member.guild_permissions.administrator or any(r.id == ROLE_MANAGER_ROLE_ID for r in member.roles)
+
+
+@bot.tree.command(name='role', description='إعطاء رتبة لعضو أو سحبها منه')
+@app_commands.describe(action='اختر إعطاء أو سحب', member='العضو المستهدف', role='الرتبة المطلوبة')
+@app_commands.choices(action=[
+    app_commands.Choice(name='إعطاء رتبة', value='add'),
+    app_commands.Choice(name='سحب رتبة', value='remove'),
+])
+async def manage_role_command(interaction: discord.Interaction, action: app_commands.Choice[str],
+                              member: discord.Member, role: discord.Role):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return await interaction.response.send_message('هذا الأمر داخل السيرفر فقط.', ephemeral=True)
+    if not role_manager_allowed(interaction.user):
+        return await interaction.response.send_message(
+            f'هذا الأمر مخصص لحاملي رتبة <@&{ROLE_MANAGER_ROLE_ID}> أو من لديهم Administrator فقط.',
+            ephemeral=True
+        )
+    if role.is_default() or role.managed:
+        return await interaction.response.send_message('لا يمكن تعديل هذه الرتبة.', ephemeral=True)
+    if interaction.user.id != interaction.guild.owner_id and role >= interaction.user.top_role:
+        return await interaction.response.send_message('لا يمكنك تعديل رتبة أعلى من رتبتك أو مساوية لها.', ephemeral=True)
+    me = interaction.guild.me
+    if not me or not me.guild_permissions.manage_roles:
+        return await interaction.response.send_message('البوت يحتاج صلاحية Manage Roles.', ephemeral=True)
+    if role >= me.top_role:
+        return await interaction.response.send_message('ارفع رتبة البوت فوق الرتبة المطلوب تعديلها.', ephemeral=True)
+    if member.id == interaction.guild.owner_id:
+        return await interaction.response.send_message('لا يمكن للبوت تعديل رتب هذا العضو بسبب تسلسل الرتب.', ephemeral=True)
+    try:
+        if action.value == 'add':
+            if role in member.roles:
+                return await interaction.response.send_message('العضو لديه هذه الرتبة بالفعل.', ephemeral=True)
+            await member.add_roles(role, reason=f'/role by {interaction.user} ({interaction.user.id})')
+            msg = f'تم إعطاء {role.mention} إلى {member.mention}.'
+        else:
+            if role not in member.roles:
+                return await interaction.response.send_message('العضو لا يملك هذه الرتبة.', ephemeral=True)
+            await member.remove_roles(role, reason=f'/role by {interaction.user} ({interaction.user.id})')
+            msg = f'تم سحب {role.mention} من {member.mention}.'
+        await interaction.response.send_message(msg, ephemeral=True)
+    except discord.Forbidden:
+        await interaction.response.send_message('رفض Discord العملية. تحقق من صلاحيات البوت وتسلسل الرتب.', ephemeral=True)
+    except discord.HTTPException as exc:
+        await interaction.response.send_message(f'تعذر تعديل الرتبة: {exc}', ephemeral=True)
+
+
+def save_role_template(role: discord.Role):
+    with db() as c:
+        c.execute('''INSERT INTO protected_role_templates
+            (guild_id,role_id,name,permissions,colour,hoist,mentionable,position)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(guild_id,role_id) DO UPDATE SET
+            name=excluded.name, permissions=excluded.permissions, colour=excluded.colour,
+            hoist=excluded.hoist, mentionable=excluded.mentionable, position=excluded.position''',
+            (str(role.guild.id), str(role.id), role.name, role.permissions.value,
+             role.colour.value, int(role.hoist), int(role.mentionable), role.position))
+
+
+def snapshot_member_roles(member: discord.Member):
+    with db() as c:
+        c.execute('DELETE FROM protected_role_members WHERE guild_id=? AND member_id=?',
+                  (str(member.guild.id), str(member.id)))
+        c.executemany('INSERT OR IGNORE INTO protected_role_members(guild_id,role_id,member_id) VALUES(?,?,?)',
+                      [(str(member.guild.id), str(r.id), str(member.id))
+                       for r in member.roles if r != member.guild.default_role and not r.managed])
+        for role in member.roles:
+            if role != member.guild.default_role and not role.managed:
+                c.execute('''INSERT INTO protected_role_templates
+                    (guild_id,role_id,name,permissions,colour,hoist,mentionable,position)
+                    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(guild_id,role_id) DO UPDATE SET
+                    name=excluded.name, permissions=excluded.permissions, colour=excluded.colour,
+                    hoist=excluded.hoist, mentionable=excluded.mentionable, position=excluded.position''',
+                    (str(member.guild.id), str(role.id), role.name, role.permissions.value,
+                     role.colour.value, int(role.hoist), int(role.mentionable), role.position))
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    snapshot_member_roles(after)
+
+
+@bot.event
+async def on_guild_role_create(role: discord.Role):
+    if not role.managed and not role.is_default():
+        save_role_template(role)
+
+
+@bot.event
+async def on_guild_role_update(before: discord.Role, after: discord.Role):
+    if not after.managed and not after.is_default():
+        save_role_template(after)
+
+
+@bot.event
+async def on_guild_role_delete(role: discord.Role):
+    if role.is_default() or role.managed:
+        return
+    guild = role.guild
+    save_role_template(role)
+    actor_id = None
+    try:
+        # انتظر قليلاً حتى يظهر حدث الحذف في سجل التدقيق.
+        await asyncio.sleep(1.5)
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.role_delete):
+            if entry.target and entry.target.id == role.id:
+                actor_id = entry.user.id if entry.user else None
+                break
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        print(f'Role protection could not read audit log in guild {guild.id}: {exc}')
+
+    if actor_id in {guild.owner_id, BOT_OWNER_ID}:
+        print(f'Role protection skipped intentional deletion of {role.id} by exempt owner {actor_id}.')
+        return
+    if actor_id is None:
+        print(f'Role protection: actor for deleted role {role.id} is unknown; skipped restore to avoid overriding an owner deletion. Ensure the bot has View Audit Log.')
+        log_ch = guild.get_channel(ROLE_LOG_CHANNEL_ID)
+        if isinstance(log_ch, discord.TextChannel):
+            await log_ch.send('⚠️ تعذر تحديد منفذ حذف رتبة؛ لم أستعدها حتى لا أتجاوز حذف مالك السيرفر أو مالك البوت. فعّل للبوت صلاحية View Audit Log.')
+        return
+
+    with db() as c:
+        template = c.execute('SELECT * FROM protected_role_templates WHERE guild_id=? AND role_id=?',
+                             (str(guild.id), str(role.id))).fetchone()
+        rows = c.execute('SELECT member_id FROM protected_role_members WHERE guild_id=? AND role_id=?',
+                         (str(guild.id), str(role.id))).fetchall()
+    if not template:
+        print(f'Role protection: no saved template for deleted role {role.id}; cannot recreate.')
+        return
+    me = guild.me
+    if not me or not me.guild_permissions.manage_roles:
+        print(f'Role protection: missing Manage Roles in guild {guild.id}.')
+        return
+    try:
+        restored_role = await guild.create_role(
+            name=template['name'], permissions=discord.Permissions(int(template['permissions'])),
+            colour=discord.Colour(int(template['colour'])), hoist=bool(template['hoist']),
+            mentionable=bool(template['mentionable']), reason='XL anti-role-deletion protection'
+        )
+        try:
+            desired_position = min(int(template['position']), max(1, me.top_role.position - 1))
+            if desired_position > 0:
+                await restored_role.edit(position=desired_position, reason='XL restore deleted role position')
+        except discord.HTTPException as exc:
+            print(f'Role protection: could not restore position for {restored_role.id}: {exc}')
+    except discord.HTTPException as exc:
+        print(f'Role protection: role recreation failed in guild {guild.id}: {exc}')
+        return
+
+    restored_count, skipped_count = 0, 0
+    for row in rows:
+        member_id = int(row['member_id'])
+        try:
+            member = guild.get_member(member_id) or await guild.fetch_member(member_id)
+            await member.add_roles(restored_role, reason='XL restore membership after role deletion')
+            restored_count += 1
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            skipped_count += 1
+    log_ch = guild.get_channel(ROLE_LOG_CHANNEL_ID)
+    if isinstance(log_ch, discord.TextChannel):
+        actor_text = f'<@{actor_id}>' if actor_id else 'غير معروف (تعذر تحديده من سجل التدقيق)'
+        await log_ch.send(
+            f'⚠️ **XL | حماية حذف الرتب**\n'
+            f'تم حذف الرتبة **{discord.utils.escape_markdown(template["name"])}**. '
+            f'تم إنشاء رتبة بديلة {restored_role.mention}.\n'
+            f'المنفذ: {actor_text}\n'
+            f'تمت إعادة الرتبة إلى **{restored_count}** عضو، وتعذر على **{skipped_count}** عضو.'
+        )
 
 
 def xp_for_next(level: int) -> int:
@@ -603,6 +776,7 @@ async def restore_expired_timeouts():
 
 @bot.event
 async def on_member_join(member: discord.Member):
+    snapshot_member_roles(member)
     row = get_case(member.guild.id, member.id, 'timeout')
     if not row or not row['expires_at']:
         return
@@ -790,6 +964,15 @@ async def on_ready():
         print(f'Command sync failed: {exc}')
 
     for guild in bot.guilds:
+        # تهيئة نسخة احتياطية للرتب والأعضاء الموجودين عند تشغيل البوت.
+        for role in guild.roles:
+            if not role.managed and not role.is_default():
+                save_role_template(role)
+        try:
+            async for member in guild.fetch_members(limit=None):
+                snapshot_member_roles(member)
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            print(f'Role protection: member snapshot incomplete in guild {guild.id}: {exc}')
         if get_afk_voice_channel_id(guild.id):
             schedule_afk_reconnect(guild)
 
